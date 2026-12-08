@@ -281,6 +281,11 @@
 
     // Input events are composed, so they reach the host element.
     el.addEventListener("input", function (event) {
+      // Ignore input events caused by setting the text programmatically (chips, swap, recents).
+      if (field.programmaticText != null) {
+        if (readElementText(el, event) === field.programmaticText) return;
+        field.programmaticText = null; // user typed something different
+      }
       field.seq++; // invalidate any in-flight selection fetch
       field.pending = null;
       field.selection = null;
@@ -364,8 +369,8 @@
       return {
         placeId: s.placeId || null,
         location: s.location || null,
-        text: s.label || field.text || "",
-        label: s.label || field.text || "",
+        text: s.text || s.label || field.text || "",
+        label: s.label || s.text || field.text || "",
         isCurrentLocation: !!s.isCurrentLocation
       };
     }
@@ -529,7 +534,10 @@
     });
     state.overlays = [];
     state.markers.forEach(function (m) {
-      try { m.setMap(null); } catch (e) { /* ignore */ }
+      try {
+        if (typeof m.setMap === "function") m.setMap(null);
+        else m.map = null;
+      } catch (e) { /* ignore */ }
     });
     state.markers = [];
   }
@@ -570,26 +578,40 @@
 
     // Origin/destination markers from the fastest route's geometry.
     const ref = routes.find(function (r) { return r.path && r.path.length; });
-    const Marker = state.MarkerCtor;
-    if (ref && Marker) {
-      try {
-        const start = ref.path[0];
-        const end = ref.path[ref.path.length - 1];
-        state.markers.push(new Marker({
-          position: start,
-          map: state.map,
-          label: { text: "A", color: "#ffffff", fontWeight: "700" },
-          title: "Start",
-          zIndex: 20
-        }));
-        state.markers.push(new Marker({
-          position: end,
-          map: state.map,
-          label: { text: "B", color: "#ffffff", fontWeight: "700" },
-          title: "Destination",
-          zIndex: 21
-        }));
-      } catch (e) { /* markers are non-essential */ }
+    if (ref) {
+      const start = ref.path[0];
+      const end = ref.path[ref.path.length - 1];
+      let advanced = false;
+      if (state.AdvancedMarker && state.PinElement) {
+        try {
+          const pinA = new state.PinElement({ glyphText: "A", glyphColor: "#ffffff", background: "#34a853", borderColor: "#1e7e34" });
+          const pinB = new state.PinElement({ glyphText: "B", glyphColor: "#ffffff", background: "#ea4335", borderColor: "#b3261e" });
+          state.markers.push(new state.AdvancedMarker({ position: start, map: state.map, content: pinA instanceof Node ? pinA : pinA.element, title: "Start", zIndex: 20 }));
+          state.markers.push(new state.AdvancedMarker({ position: end, map: state.map, content: pinB instanceof Node ? pinB : pinB.element, title: "Destination", zIndex: 21 }));
+          advanced = true;
+        } catch (e) {
+          advanced = false;
+        }
+      }
+      const Marker = state.MarkerCtor;
+      if (!advanced && Marker) {
+        try {
+          state.markers.push(new Marker({
+            position: start,
+            map: state.map,
+            label: { text: "A", color: "#ffffff", fontWeight: "700" },
+            title: "Start",
+            zIndex: 20
+          }));
+          state.markers.push(new Marker({
+            position: end,
+            map: state.map,
+            label: { text: "B", color: "#ffffff", fontWeight: "700" },
+            title: "Destination",
+            zIndex: 21
+          }));
+        } catch (e) { /* markers are non-essential */ }
+      }
     }
 
     if (hasPoints) {
@@ -622,7 +644,7 @@
     return node;
   }
 
-  function renderResults(routes, departDate) {
+  function renderResults(routes, departDate, arriveBy) {
     const list = dom.routeList;
     list.textContent = "";
     const fastest = routes[0];
@@ -637,7 +659,9 @@
       const badge = el("span", "badge" + (idx === 0 ? " badge-fastest" : ""), idx === 0 ? "Fastest" : "Alternative " + idx);
       top.appendChild(badge);
       if (idx > 0) {
-        top.appendChild(el("span", "route-diff", formatDiff(route.durationSec - fastest.durationSec)));
+        const diffSec = route.durationSec - fastest.durationSec;
+        const sameMinute = displayedMinutes(route.durationSec) === displayedMinutes(fastest.durationSec);
+        top.appendChild(el("span", "route-diff", sameMinute ? formatDiffPrecise(diffSec) : formatDiff(diffSec)));
       }
       btn.appendChild(top);
 
@@ -681,7 +705,8 @@
     });
 
     const count = routes.length;
-    const when = departDate ? "Leaving " + formatTimeOfDay(departDate) : "Leaving now";
+    const when = arriveBy ? "Leaving now · arrive by " + formatTimeOfDay(arriveBy)
+      : (departDate ? "Leaving " + formatTimeOfDay(departDate) : "Leaving now");
     dom.resultsSummary.textContent =
       count + (count === 1 ? " route" : " routes") + " · fastest " + formatDuration(fastest.durationSec) + " · " + when;
 
@@ -710,6 +735,9 @@
   /* ---------------- Google Maps link ---------------- */
 
   function endpointUrlValue(ep) {
+    if (!ep.placeId && ep.location) {
+      return ep.location.lat.toFixed(6) + "," + ep.location.lng.toFixed(6);
+    }
     if (ep.isCurrentLocation && ep.location) {
       return ep.location.lat.toFixed(6) + "," + ep.location.lng.toFixed(6);
     }
@@ -790,11 +818,24 @@
       return;
     }
 
-    const depart = readDepartureTime();
-    if (!depart.ok) {
-      showError(depart.message);
-      if (dom.depart) dom.depart.focus();
-      return;
+    let depart;
+    let arriveBy = null;
+    if (x.timeMode === "arrive") {
+      const ab = readArriveBy();
+      if (!ab.ok) {
+        showError(ab.message);
+        if (dom.depart) dom.depart.focus();
+        return;
+      }
+      arriveBy = ab.date;
+      depart = { ok: true }; // routes shown are for leaving now
+    } else {
+      depart = readDepartureTime();
+      if (!depart.ok) {
+        showError(depart.message);
+        if (dom.depart) dom.depart.focus();
+        return;
+      }
     }
 
     const body = buildRoutesRequest(origin, destination, {
@@ -813,8 +854,17 @@
       state.lastOrigin = origin;
       state.lastDestination = destination;
       drawRoutes(routes);
-      renderResults(routes, depart.date || null);
+      renderResults(routes, depart.date || null, arriveBy);
       selectRoute(0, false);
+      recordRecentTrip(origin, destination);
+      runLeaveComparison({
+        origin: origin,
+        destination: destination,
+        departDate: depart.date || null,
+        arriveBy: arriveBy,
+        baseDurationSec: routes[0].durationSec,
+        baseIsNow: !depart.date
+      });
 
       if (isMobileLayout()) {
         requestAnimationFrame(function () {
@@ -833,6 +883,1035 @@
 
   function focusAutocomplete(elRef) {
     try { if (elRef && typeof elRef.focus === "function") elRef.focus(); } catch (e) { /* ignore */ }
+  }
+
+
+  /* ================= v2: favourites, recents, leave-time, PWA ================= */
+
+  const STORE_FAVS = "fastestRoute.favourites.v1";
+  const STORE_RECENTS = "fastestRoute.recents.v1";
+  const STORE_INSTALL_HINT = "fastestRoute.installHintDismissed.v1";
+  const PRESET_LABELS = ["Home", "Office", "Soccer field"];
+  const MAX_RECENTS = 5;
+  const LEAVE_OFFSETS_MIN = [0, 15, 30, 45, 60, 90, 120];
+  const COMPARE_FIELD_MASK = "routes.duration,routes.distanceMeters,routes.description";
+
+  const x = {
+    favourites: [],
+    recents: [],
+    timeMode: "leave", // "leave" | "arrive"
+    sheet: { editingId: null, label: "", source: null, search: null, searchSeq: 0, location: null },
+    searchEl: null,
+    compareSeq: 0
+  };
+
+  /* ---------------- Storage ---------------- */
+
+  function loadJSON(key, fallback) {
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (!raw) return fallback;
+      const val = JSON.parse(raw);
+      return val == null ? fallback : val;
+    } catch (e) {
+      return fallback;
+    }
+  }
+
+  function saveJSON(key, val) {
+    try {
+      window.localStorage.setItem(key, JSON.stringify(val));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function uid() {
+    return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  }
+
+  function cleanEndpoint(ep) {
+    if (!ep || typeof ep !== "object") return null;
+    const loc = ep.location && isFinite(ep.location.lat) && isFinite(ep.location.lng)
+      ? { lat: Number(ep.location.lat), lng: Number(ep.location.lng) } : null;
+    const out = {
+      placeId: typeof ep.placeId === "string" && ep.placeId ? ep.placeId : null,
+      location: loc,
+      text: typeof ep.text === "string" ? ep.text : "",
+      label: typeof ep.label === "string" ? ep.label : "",
+      isCurrentLocation: !!ep.isCurrentLocation
+    };
+    if (!out.placeId && !out.location && !out.text) return null;
+    return out;
+  }
+
+  function endpointName(ep) {
+    if (!ep) return "";
+    if (ep.isCurrentLocation) return "My location";
+    return ep.label || ep.text || (ep.location ? ep.location.lat.toFixed(4) + ", " + ep.location.lng.toFixed(4) : "");
+  }
+
+  function endpointKey(ep) {
+    if (!ep) return "";
+    if (ep.placeId) return "p:" + ep.placeId;
+    if (ep.location) return "l:" + ep.location.lat.toFixed(4) + "," + ep.location.lng.toFixed(4);
+    return "t:" + (ep.text || "").trim().toLowerCase();
+  }
+
+  function loadStores() {
+    const favs = loadJSON(STORE_FAVS, []);
+    x.favourites = Array.isArray(favs) ? favs.filter(function (f) {
+      return f && typeof f.id === "string" && typeof f.label === "string" && cleanEndpoint(f.place);
+    }).map(function (f) {
+      f.place = cleanEndpoint(f.place);
+      return f;
+    }) : [];
+    const rec = loadJSON(STORE_RECENTS, []);
+    x.recents = Array.isArray(rec) ? rec.filter(function (r) {
+      return r && cleanEndpoint(r.origin) && cleanEndpoint(r.destination);
+    }).map(function (r) {
+      r.origin = cleanEndpoint(r.origin);
+      r.destination = cleanEndpoint(r.destination);
+      return r;
+    }).slice(0, MAX_RECENTS) : [];
+  }
+
+  /* ---------------- Icons ---------------- */
+
+  const FAV_ICONS = {
+    home: '<path d="M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z" fill="currentColor"/>',
+    office: '<path d="M5 21V4a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1v5h3a1 1 0 0 1 1 1v11h-5v-4h-4v4zm3-14h2V5H8zm4 0h2V5h-2zM8 11h2V9H8zm4 0h2V9h-2zm0 4h2v-2h-2zm-4 0h2v-2H8z" fill="currentColor"/>',
+    soccer: '<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7.5l3.3 2.4-1.3 3.9h-4L8.7 9.9z" fill="currentColor"/><path d="M12 3v4.5M15.3 9.9l4.2-1.4M14 13.8l2.6 3.6M10 13.8l-2.6 3.6M8.7 9.9L4.5 8.5" stroke="currentColor" stroke-width="1.6" fill="none"/>',
+    star: '<path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1.1 5.9L12 16.9l-5.3 2.8 1.1-5.9L3.5 9.7l5.9-.8z" fill="currentColor"/>',
+    pin: '<path d="M12 2a7 7 0 0 0-7 7c0 5.25 7 13 7 13s7-7.75 7-13a7 7 0 0 0-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5z" fill="currentColor"/>'
+  };
+
+  function favIconKey(label) {
+    const l = (label || "").toLowerCase();
+    if (/\bhome|house\b/.test(l)) return "home";
+    if (/office|work/.test(l)) return "office";
+    if (/soccer|football|field|club|arena|gym/.test(l)) return "soccer";
+    return "star";
+  }
+
+  function iconSvg(key, size) {
+    const s = size || 18;
+    return '<svg viewBox="0 0 24 24" width="' + s + '" height="' + s + '" aria-hidden="true" focusable="false">' +
+      (FAV_ICONS[key] || FAV_ICONS.star) + "</svg>";
+  }
+
+  /* ---------------- Applying an endpoint to a field ---------------- */
+
+  function applyEndpointToField(which, ep, displayText) {
+    const field = state[which];
+    const elRef = which === "from" ? state.fromEl : state.toEl;
+    field.seq++;
+    field.pending = null;
+    // Keep the real place (even a text-only address) as the selection; the input may show a favourite label.
+    field.selection = {
+      placeId: ep.placeId || null,
+      location: ep.location ? { lat: ep.location.lat, lng: ep.location.lng } : null,
+      label: ep.label || ep.text || "",
+      text: ep.text || ep.label || "",
+      isCurrentLocation: !!ep.isCurrentLocation
+    };
+    const text = displayText || endpointName(ep);
+    field.text = text;
+    field.programmaticText = text;
+    if (elRef) setElementText(elRef, text);
+    if (which === "from") setFromStatus("");
+  }
+
+  function swapEndpoints() {
+    hideError();
+    const a = resolveEndpoint("from");
+    const b = resolveEndpoint("to");
+    const aText = a ? (readElementText(state.fromEl, null) || endpointName(a)) : "";
+    const bText = b ? (readElementText(state.toEl, null) || endpointName(b)) : "";
+    if (b) applyEndpointToField("from", b, bText); else clearField("from");
+    if (a) applyEndpointToField("to", a, aText); else clearField("to");
+    const btn = $("swap-btn");
+    if (btn) {
+      btn.classList.remove("spin-once");
+      void btn.offsetWidth;
+      btn.classList.add("spin-once");
+    }
+  }
+
+  function clearField(which) {
+    const field = state[which];
+    field.seq++;
+    field.pending = null;
+    field.selection = null;
+    field.text = "";
+    const elRef = which === "from" ? state.fromEl : state.toEl;
+    if (elRef) setElementText(elRef, "");
+    if (which === "from") setFromStatus("");
+  }
+
+  /* ---------------- Favourites UI ---------------- */
+
+  function renderFavChips() {
+    ["from", "to"].forEach(function (which) {
+      const row = $(which + "-chips");
+      if (!row) return;
+      row.textContent = "";
+      const savedLabels = x.favourites.map(function (f) { return f.label.toLowerCase(); });
+
+      x.favourites.forEach(function (fav) {
+        const chip = el("button", "fav-chip");
+        chip.type = "button";
+        chip.innerHTML = iconSvg(favIconKey(fav.label), 16);
+        chip.appendChild(el("span", "fav-chip-text", fav.label));
+        chip.setAttribute("aria-label", "Use " + fav.label + " as " + (which === "from" ? "start" : "destination") + ": " + endpointName(fav.place));
+        chip.addEventListener("click", function () {
+          hideError();
+          applyEndpointToField(which, fav.place, fav.label);
+        });
+        row.appendChild(chip);
+      });
+
+      PRESET_LABELS.forEach(function (label) {
+        if (savedLabels.indexOf(label.toLowerCase()) !== -1) return;
+        const chip = el("button", "fav-chip is-unset");
+        chip.type = "button";
+        chip.innerHTML = iconSvg(favIconKey(label), 16);
+        chip.appendChild(el("span", "fav-chip-text", "Set " + label));
+        chip.setAttribute("aria-label", "Save a place as " + label);
+        chip.addEventListener("click", function () { openFavSheet(null, label, which); });
+        row.appendChild(chip);
+      });
+      row.hidden = row.children.length === 0;
+    });
+  }
+
+  function renderFavList() {
+    const list = $("fav-list");
+    if (!list) return;
+    list.textContent = "";
+    if (!x.favourites.length) {
+      const li = el("li", "ios-empty", "No favourites yet. Tap “+ Add”, or a “Set Home / Office / Soccer field” chip, to save places you use often.");
+      list.appendChild(li);
+      return;
+    }
+    x.favourites.forEach(function (fav) {
+      const li = el("li", "ios-row");
+      const icon = el("span", "row-icon");
+      icon.innerHTML = iconSvg(favIconKey(fav.label), 20);
+      li.appendChild(icon);
+
+      const text = el("div", "row-text");
+      text.appendChild(el("span", "row-title", fav.label));
+      text.appendChild(el("span", "row-sub", endpointName(fav.place)));
+      li.appendChild(text);
+
+      const actions = el("div", "row-actions");
+      const bFrom = el("button", "mini-btn", "From");
+      bFrom.type = "button";
+      bFrom.setAttribute("aria-label", "Use " + fav.label + " as start");
+      bFrom.addEventListener("click", function () { hideError(); applyEndpointToField("from", fav.place, fav.label); scrollToForm(); });
+      const bTo = el("button", "mini-btn", "To");
+      bTo.type = "button";
+      bTo.setAttribute("aria-label", "Use " + fav.label + " as destination");
+      bTo.addEventListener("click", function () { hideError(); applyEndpointToField("to", fav.place, fav.label); scrollToForm(); });
+      const bEdit = el("button", "mini-btn mini-btn-plain", "Edit");
+      bEdit.type = "button";
+      bEdit.setAttribute("aria-label", "Edit " + fav.label);
+      bEdit.addEventListener("click", function () { openFavSheet(fav.id); });
+      actions.appendChild(bFrom);
+      actions.appendChild(bTo);
+      actions.appendChild(bEdit);
+      li.appendChild(actions);
+      list.appendChild(li);
+    });
+  }
+
+  function scrollToForm() {
+    try {
+      dom.form.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ---------------- Favourite sheet ---------------- */
+
+  function setSheetError(msg) {
+    const e = $("fav-sheet-error");
+    if (!e) return;
+    e.textContent = msg || "";
+    e.hidden = !msg;
+  }
+
+  function renderLabelChoices() {
+    const box = $("fav-label-choices");
+    if (!box) return;
+    box.textContent = "";
+    PRESET_LABELS.forEach(function (label) {
+      const b = el("button", "label-choice", label);
+      b.type = "button";
+      b.setAttribute("role", "radio");
+      const active = x.sheet.label.toLowerCase() === label.toLowerCase();
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-checked", active ? "true" : "false");
+      b.addEventListener("click", function () {
+        x.sheet.label = label;
+        const custom = $("fav-custom-label");
+        if (custom) custom.value = "";
+        renderLabelChoices();
+      });
+      box.appendChild(b);
+    });
+  }
+
+  function fieldSummary(which) {
+    const ep = resolveEndpoint(which);
+    if (!ep) return "Empty";
+    return endpointName(ep) || "Empty";
+  }
+
+  function setSheetSource(source) {
+    x.sheet.source = source;
+    ["from", "to", "location", "keep"].forEach(function (s) {
+      const b = $("fav-src-" + s);
+      if (!b) return;
+      const active = s === source;
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-checked", active ? "true" : "false");
+    });
+    setSheetError("");
+  }
+
+  function refreshSourceSubs() {
+    const f = $("fav-src-from-sub");
+    const t = $("fav-src-to-sub");
+    if (f) f.textContent = fieldSummary("from");
+    if (t) t.textContent = fieldSummary("to");
+    const l = $("fav-src-location-sub");
+    if (l && !x.sheet.location) l.textContent = "Tap to use GPS";
+  }
+
+  function openFavSheet(editId, presetLabel, preferWhich) {
+    const sheet = $("fav-sheet");
+    if (!sheet) return;
+    const editing = editId ? x.favourites.find(function (f) { return f.id === editId; }) : null;
+    x.sheet.editingId = editing ? editing.id : null;
+    x.sheet.search = null;
+    x.sheet.location = null;
+    x.sheet.label = editing ? editing.label : (presetLabel || "");
+    $("fav-sheet-title").textContent = editing ? "Edit favourite" : "Save favourite";
+    const custom = $("fav-custom-label");
+    const isPreset = PRESET_LABELS.some(function (p) { return p.toLowerCase() === x.sheet.label.toLowerCase(); });
+    custom.value = x.sheet.label && !isPreset ? x.sheet.label : "";
+    renderLabelChoices();
+
+    const keepBtn = $("fav-src-keep");
+    keepBtn.hidden = !editing;
+    $("fav-src-keep-sub").textContent = editing ? endpointName(editing.place) : "";
+    $("fav-src-location-sub").textContent = "Tap to use GPS";
+    refreshSourceSubs();
+
+    if (editing) {
+      setSheetSource("keep");
+    } else {
+      const fromEp = resolveEndpoint("from");
+      const toEp = resolveEndpoint("to");
+      if (preferWhich === "to" && toEp) setSheetSource("to");
+      else if (preferWhich === "from" && fromEp) setSheetSource("from");
+      else if (fromEp) setSheetSource("from");
+      else if (toEp) setSheetSource("to");
+      else setSheetSource("location");
+    }
+    if (x.searchEl) setElementText(x.searchEl, "");
+    $("fav-delete").hidden = !editing;
+    $("fav-save").textContent = editing ? "Save changes" : "Save";
+    setSheetError("");
+    sheet.hidden = false;
+    document.body.classList.add("sheet-open");
+  }
+
+  function closeFavSheet() {
+    const sheet = $("fav-sheet");
+    if (sheet) sheet.hidden = true;
+    document.body.classList.remove("sheet-open");
+  }
+
+  function getPositionPromise() {
+    return new Promise(function (resolve, reject) {
+      if (!("geolocation" in navigator)) {
+        reject(userError("Location isn't supported on this device."));
+        return;
+      }
+      navigator.geolocation.getCurrentPosition(
+        function (pos) {
+          const c = pos && pos.coords;
+          if (!c || !isFinite(c.latitude) || !isFinite(c.longitude)) {
+            reject(userError("Your location is unavailable right now."));
+            return;
+          }
+          resolve({ lat: c.latitude, lng: c.longitude });
+        },
+        function (err) {
+          if (err && err.code === 1) reject(userError("Location permission was denied. Allow location access for this site, or choose another place."));
+          else reject(userError("Your location is unavailable right now. Try again or choose another place."));
+        },
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 }
+      );
+    });
+  }
+
+  async function resolveSheetPlace() {
+    const src = x.sheet.source;
+    if (src === "keep") {
+      const editing = x.favourites.find(function (f) { return f.id === x.sheet.editingId; });
+      if (editing) return cleanEndpoint(editing.place);
+      throw userError("Choose a place to save.");
+    }
+    if (src === "from" || src === "to") {
+      const pend = state[src].pending;
+      if (pend) { try { await pend; } catch (e) { /* ignore */ } }
+      const ep = resolveEndpoint(src);
+      if (!ep) throw userError("The " + (src === "from" ? "From" : "To") + " field is empty. Choose another place.");
+      return cleanEndpoint(ep);
+    }
+    if (src === "location") {
+      let loc = x.sheet.location;
+      if (!loc) {
+        $("fav-src-location-sub").textContent = "Locating…";
+        try {
+          loc = await getPositionPromise();
+        } finally {
+          if (!x.sheet.location) $("fav-src-location-sub").textContent = "Tap to use GPS";
+        }
+        x.sheet.location = loc;
+      }
+      $("fav-src-location-sub").textContent = loc.lat.toFixed(5) + ", " + loc.lng.toFixed(5);
+      return { placeId: null, location: { lat: loc.lat, lng: loc.lng }, text: "Pinned location", label: "Pinned location", isCurrentLocation: false };
+    }
+    if (src === "search") {
+      if (x.sheet.search) return cleanEndpoint(x.sheet.search);
+      const typed = x.searchEl ? (readElementText(x.searchEl, null) || "").trim() : "";
+      if (typed) return { placeId: null, location: null, text: typed, label: typed, isCurrentLocation: false };
+      throw userError("Search for a place to save.");
+    }
+    throw userError("Choose a place to save.");
+  }
+
+  async function saveFavouriteFromSheet() {
+    const custom = ($("fav-custom-label").value || "").trim();
+    const label = custom || (x.sheet.label || "").trim();
+    if (!label) {
+      setSheetError("Choose a label or type a custom one.");
+      return;
+    }
+    const saveBtn = $("fav-save");
+    saveBtn.disabled = true;
+    let place;
+    try {
+      place = await resolveSheetPlace();
+    } catch (err) {
+      setSheetError((err && err.userMessage) || "Couldn't get that place.");
+      saveBtn.disabled = false;
+      return;
+    }
+    saveBtn.disabled = false;
+    if (!place) {
+      setSheetError("Choose a place to save.");
+      return;
+    }
+    const dup = x.favourites.find(function (f) {
+      return f.id !== x.sheet.editingId && f.label.toLowerCase() === label.toLowerCase();
+    });
+    if (x.sheet.editingId) {
+      const fav = x.favourites.find(function (f) { return f.id === x.sheet.editingId; });
+      if (fav) {
+        fav.label = label;
+        fav.place = place;
+      }
+      if (dup) x.favourites = x.favourites.filter(function (f) { return f !== dup; });
+    } else if (dup) {
+      dup.place = place; // overwrite existing favourite with same label
+    } else {
+      x.favourites.push({ id: uid(), label: label, place: place });
+    }
+    saveJSON(STORE_FAVS, x.favourites);
+    renderFavChips();
+    renderFavList();
+    closeFavSheet();
+  }
+
+  function deleteFavouriteFromSheet() {
+    if (!x.sheet.editingId) return;
+    x.favourites = x.favourites.filter(function (f) { return f.id !== x.sheet.editingId; });
+    saveJSON(STORE_FAVS, x.favourites);
+    renderFavChips();
+    renderFavList();
+    closeFavSheet();
+  }
+
+  function setupSearchAutocomplete(PlaceAutocompleteElement) {
+    const box = $("fav-search-box");
+    if (!box || typeof PlaceAutocompleteElement !== "function") return;
+    let elRef;
+    const options = { requestedRegion: "ca", locationBias: { center: GTA_CENTER, radius: BIAS_RADIUS_M } };
+    try {
+      elRef = new PlaceAutocompleteElement(options);
+    } catch (e) {
+      elRef = new PlaceAutocompleteElement({});
+    }
+    try { elRef.placeholder = "Or search for a place"; } catch (e) { /* ignore */ }
+    elRef.id = "fav-search-autocomplete";
+    elRef.setAttribute("aria-label", "Search for a place to save");
+    elRef.classList.add("place-ac");
+    box.appendChild(elRef);
+    x.searchEl = elRef;
+
+    elRef.addEventListener("gmp-select", async function (event) {
+      try {
+        const prediction = event && event.placePrediction;
+        if (!prediction || typeof prediction.toPlace !== "function") return;
+        const seq = ++x.sheet.searchSeq;
+        const place = prediction.toPlace();
+        await place.fetchFields({ fields: ["displayName", "formattedAddress", "location", "id"] });
+        if (seq !== x.sheet.searchSeq) return;
+        x.sheet.search = {
+          placeId: place.id || null,
+          location: toLatLngLiteral(place.location),
+          label: place.formattedAddress || place.displayName || "",
+          text: place.formattedAddress || place.displayName || "",
+          isCurrentLocation: false
+        };
+        setSheetSource("search");
+        elRef.classList.add("is-picked");
+      } catch (e) {
+        setSheetError("Couldn't load details for that place. Try again.");
+      }
+    });
+    elRef.addEventListener("input", function () {
+      x.sheet.searchSeq++;
+      x.sheet.search = null;
+    });
+  }
+
+  /* ---------------- Recent trips ---------------- */
+
+  function displayNameFor(which, ep) {
+    const elRef = which === "from" ? state.fromEl : state.toEl;
+    const shown = (readElementText(elRef, null) || "").trim();
+    if (shown && ep && !ep.isCurrentLocation) return shown;
+    return endpointName(ep);
+  }
+
+  function recordRecentTrip(origin, destination) {
+    const o = cleanEndpoint(origin);
+    const d = cleanEndpoint(destination);
+    if (!o || !d) return;
+    const key = endpointKey(o) + ">" + endpointKey(d);
+    x.recents = x.recents.filter(function (r) {
+      return endpointKey(r.origin) + ">" + endpointKey(r.destination) !== key;
+    });
+    x.recents.unshift({
+      id: uid(),
+      origin: o,
+      originName: displayNameFor("from", origin),
+      destination: d,
+      destinationName: displayNameFor("to", destination),
+      ts: Date.now()
+    });
+    x.recents = x.recents.slice(0, MAX_RECENTS);
+    saveJSON(STORE_RECENTS, x.recents);
+    renderRecents();
+  }
+
+  function shortName(name) {
+    const s = String(name || "");
+    const first = s.split(",")[0].trim();
+    return first || s;
+  }
+
+  function formatWhen(ts) {
+    try {
+      const d = new Date(ts);
+      const now = new Date();
+      const sameDay = d.toDateString() === now.toDateString();
+      const time = d.toLocaleTimeString("en-CA", { hour: "numeric", minute: "2-digit" });
+      if (sameDay) return "Today " + time;
+      return d.toLocaleDateString("en-CA", { weekday: "short", month: "short", day: "numeric" }) + " " + time;
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function renderRecents() {
+    const section = $("recents");
+    const list = $("recent-list");
+    if (!section || !list) return;
+    list.textContent = "";
+    section.hidden = x.recents.length === 0;
+    x.recents.forEach(function (r) {
+      const li = el("li", "ios-row");
+      const btn = el("button", "row-button");
+      btn.type = "button";
+      const icon = el("span", "row-icon row-icon-muted");
+      icon.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 7v5l3 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3L4.5 9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 4.5V9H9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      btn.appendChild(icon);
+      const text = el("div", "row-text");
+      const oName = r.originName || endpointName(r.origin);
+      const dName = r.destinationName || endpointName(r.destination);
+      text.appendChild(el("span", "row-title", shortName(oName) + " → " + shortName(dName)));
+      text.appendChild(el("span", "row-sub", formatWhen(r.ts)));
+      btn.appendChild(text);
+      btn.appendChild(el("span", "row-chevron", "›"));
+      btn.setAttribute("aria-label", "Run trip again: " + oName + " to " + dName);
+      btn.addEventListener("click", function () { rerunTrip(r); });
+      li.appendChild(btn);
+      list.appendChild(li);
+    });
+  }
+
+  function rerunTrip(r) {
+    hideError();
+    applyEndpointToField("from", r.origin, r.originName || endpointName(r.origin));
+    applyEndpointToField("to", r.destination, r.destinationName || endpointName(r.destination));
+    if (dom.depart) dom.depart.value = "";
+    scrollToForm();
+    onFind(null);
+  }
+
+  /* ---------------- Time mode: leave at / arrive by ---------------- */
+
+  function setTimeMode(mode) {
+    x.timeMode = mode === "arrive" ? "arrive" : "leave";
+    [["mode-leave", "leave"], ["mode-arrive", "arrive"]].forEach(function (pair) {
+      const b = $(pair[0]);
+      if (!b) return;
+      const active = pair[1] === x.timeMode;
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-checked", active ? "true" : "false");
+    });
+    const hint = $("depart-hint");
+    if (hint) {
+      hint.textContent = x.timeMode === "arrive"
+        ? "Pick when you need to arrive. We'll suggest the latest time to leave."
+        : "Optional. Leave empty to use current traffic.";
+    }
+  }
+
+  /** Arrive-by validation. Returns {ok, date?, message?} */
+  function readArriveBy() {
+    const raw = dom.depart ? dom.depart.value : "";
+    if (!raw) return { ok: false, message: "Choose the time you need to arrive by." };
+    const date = parseLocalDateTime(raw);
+    if (!date) return { ok: false, message: "Please enter a valid arrival date and time." };
+    if (date.getTime() - Date.now() < 60000) return { ok: false, message: "Arrival time must be in the future." };
+    return { ok: true, date: date };
+  }
+
+  /* ---------------- Precise differences ---------------- */
+
+  function formatPreciseDiff(sec) {
+    if (!isFinite(sec)) return "";
+    const s = Math.round(Math.abs(sec));
+    if (s < 60) return s + " s";
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    if (m < 60) return r ? m + " min " + r + " s" : m + " min";
+    const h = Math.floor(m / 60);
+    return h + " h " + pad2(m % 60) + " min";
+  }
+
+  function formatDiffPrecise(diffSec) {
+    if (!isFinite(diffSec)) return "";
+    if (Math.round(diffSec) <= 0) return "About the same";
+    return "+" + formatPreciseDiff(diffSec);
+  }
+
+  function displayedMinutes(sec) {
+    return Math.max(1, Math.round(sec / 60));
+  }
+
+  /* ---------------- Leave-time comparison ---------------- */
+
+  async function compareFetch(body) {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = setTimeout(function () { if (controller) controller.abort(); }, REQUEST_TIMEOUT_MS);
+    try {
+      const res = await fetch(ROUTES_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Goog-Api-Key": API_KEY,
+          "X-Goog-FieldMask": COMPARE_FIELD_MASK
+        },
+        body: JSON.stringify(body),
+        signal: controller ? controller.signal : undefined
+      });
+      let data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const routes = data && Array.isArray(data.routes) ? data.routes : [];
+      let best = null;
+      routes.forEach(function (r) {
+        const d = parseDurationSeconds(r.duration);
+        if (isFinite(d) && (!best || d < best.durationSec)) {
+          best = { durationSec: d, description: r.description || "", distanceMeters: r.distanceMeters };
+        }
+      });
+      if (!best) throw new Error("no route");
+      return best;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function compareBody(origin, destination, departMs, nowMs) {
+    const opts = {
+      avoidTolls: dom.avoidTolls.checked,
+      avoidHighways: dom.avoidHighways.checked
+    };
+    if (departMs - nowMs > 60000) opts.departureTime = new Date(departMs).toISOString();
+    const body = buildRoutesRequest(origin, destination, opts);
+    body.computeAlternativeRoutes = false;
+    return body;
+  }
+
+  function formatClock(ms) {
+    try {
+      return new Date(ms).toLocaleTimeString("en-CA", { hour: "numeric", minute: "2-digit" });
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function formatDayPrefix(ms) {
+    const d = new Date(ms);
+    const now = new Date();
+    if (d.toDateString() === now.toDateString()) return "";
+    const tomorrow = new Date(now.getTime() + 86400000);
+    if (d.toDateString() === tomorrow.toDateString()) return "Tomorrow ";
+    return d.toLocaleDateString("en-CA", { weekday: "short", month: "short", day: "numeric" }) + " ";
+  }
+
+  function offsetLabel(min) {
+    if (min === 0) return "Now";
+    return "+" + min + " min";
+  }
+
+  /**
+   * Runs the leave-time comparison for the trip.
+   * ctx: { origin, destination, departDate (leave mode, optional), arriveBy (Date|null), baseDurationSec }
+   */
+  async function runLeaveComparison(ctx) {
+    const section = $("leave-time");
+    if (!section) return;
+    const seq = ++x.compareSeq;
+    section.hidden = false;
+    $("leave-time-status").textContent = "Checking traffic…";
+    $("leave-time-summary").textContent = "";
+    $("leave-time-list").textContent = "";
+    const arriveBox = $("arrive-by-result");
+    arriveBox.hidden = true;
+    arriveBox.textContent = "";
+
+    const nowMs = Date.now();
+    const baseMs = ctx.departDate ? Math.max(ctx.departDate.getTime(), nowMs) : nowMs;
+    const baseIsNow = baseMs - nowMs <= 60000;
+
+    // Build candidate set: base + offsets, plus arrive-by probes.
+    const candidates = [];
+    function addCandidate(ms, tag) {
+      const rounded = Math.round(ms / 60000) * 60000;
+      const existing = candidates.find(function (c) { return Math.abs(c.ms - rounded) < 60000; });
+      if (existing) {
+        if (tag) existing.tags[tag] = true;
+        return existing;
+      }
+      const c = { ms: rounded, tags: {} };
+      if (tag) c.tags[tag] = true;
+      candidates.push(c);
+      return c;
+    }
+    LEAVE_OFFSETS_MIN.forEach(function (m) {
+      const c = addCandidate(baseMs + m * 60000, m === 0 ? "base" : null);
+      c.offsetMin = c.offsetMin == null ? m : Math.min(c.offsetMin, m);
+    });
+
+    if (ctx.arriveBy) {
+      const target = ctx.arriveBy.getTime() - (ctx.baseDurationSec || 1800) * 1000;
+      [-30, -15, 0, 10].forEach(function (m) {
+        const t = target + m * 60000;
+        if (t >= nowMs - 30000) addCandidate(t, "probe");
+      });
+    }
+    candidates.sort(function (a, b) { return a.ms - b.ms; });
+
+    const results = await Promise.all(candidates.map(async function (c) {
+      // Reuse the route already computed for "now"/base if it matches.
+      if (c.tags.base && ctx.baseIsNow !== false && ctx.baseDurationSec && isFinite(ctx.baseDurationSec)) {
+        return Object.assign({}, c, { durationSec: ctx.baseDurationSec, reused: true });
+      }
+      try {
+        const r = await compareFetch(compareBody(ctx.origin, ctx.destination, c.ms, nowMs));
+        return Object.assign({}, c, { durationSec: r.durationSec, description: r.description });
+      } catch (e) {
+        return Object.assign({}, c, { durationSec: NaN, failed: true });
+      }
+    }));
+
+    if (seq !== x.compareSeq) return; // superseded
+    $("leave-time-status").textContent = "";
+
+    const ok = results.filter(function (r) { return isFinite(r.durationSec); });
+    if (!ok.length) {
+      $("leave-time-summary").textContent = "Couldn't compare departure times right now. Please try again later.";
+      return;
+    }
+
+    // Standard comparison rows: those from the offset set (not pure probes)
+    const std = results.filter(function (r) { return r.offsetMin != null; });
+    const baseRow = std.find(function (r) { return r.tags.base; }) || std[0];
+    const stdOk = std.filter(function (r) { return isFinite(r.durationSec); });
+    let bestStd = null;
+    stdOk.forEach(function (r) {
+      if (!bestStd || r.durationSec < bestStd.durationSec - 0.5) bestStd = r; // earliest on ties
+    });
+
+    renderLeaveChart(std, bestStd, baseRow, baseIsNow);
+
+    // Summary text
+    const summary = $("leave-time-summary");
+    if (bestStd && baseRow && isFinite(baseRow.durationSec)) {
+      const saved = baseRow.durationSec - bestStd.durationSec;
+      const baseWord = baseIsNow ? "leaving now" : "leaving at " + formatDayPrefix(baseRow.ms) + formatClock(baseRow.ms);
+      if (bestStd === baseRow || Math.round(saved) < 60) {
+        if (bestStd !== baseRow && Math.round(saved) > 0) {
+          summary.textContent = "Leaving " + (bestStd.offsetMin ? "in " + offsetLabel(bestStd.offsetMin).replace("+", "") : "now") +
+            " is only " + formatPreciseDiff(saved) + " faster than " + baseWord + ". " +
+            (baseIsNow ? "Leaving now is fine." : "");
+        } else {
+          summary.textContent = baseIsNow ? "Leaving now is the best option in the next 2 hours."
+            : "Your chosen departure time is the best option in the following 2 hours.";
+        }
+      } else {
+        const when = bestStd.offsetMin === 0 ? "now" : "at " + formatDayPrefix(bestStd.ms) + formatClock(bestStd.ms) +
+          " (in " + offsetLabel(bestStd.offsetMin).replace("+", "") + ")";
+        summary.textContent = "Best: leave " + when + " — saves " + formatPreciseDiff(saved) + " vs " + baseWord + ".";
+      }
+    }
+
+    // Arrive-by: if the latest on-time sample still has lots of slack, probe a later departure (max 2 extra calls).
+    if (ctx.arriveBy) {
+      const arriveMs = ctx.arriveBy.getTime();
+      for (let i = 0; i < 2; i++) {
+        const ok = results.filter(function (r) { return isFinite(r.durationSec); });
+        const onTime = ok.filter(function (r) { return r.ms + r.durationSec * 1000 <= arriveMs + 30000; });
+        if (!onTime.length) break;
+        onTime.sort(function (a, b) { return b.ms - a.ms; });
+        const latest = onTime[0];
+        const slackMin = (arriveMs - (latest.ms + latest.durationSec * 1000)) / 60000;
+        if (slackMin < 5) break;
+        const laterExists = ok.some(function (r) { return r.ms > latest.ms + 60000; });
+        let probeMs = latest.ms + Math.max(5, Math.floor(slackMin - 2)) * 60000;
+        if (laterExists) {
+          const nextLater = Math.min.apply(null, ok.filter(function (r) { return r.ms > latest.ms + 60000; }).map(function (r) { return r.ms; }));
+          probeMs = Math.min(probeMs, latest.ms + Math.round((nextLater - latest.ms) / 2 / 60000) * 60000);
+        }
+        if (probeMs <= latest.ms + 2 * 60000) break;
+        try {
+          const r = await compareFetch(compareBody(ctx.origin, ctx.destination, probeMs, Date.now()));
+          if (seq !== x.compareSeq) return;
+          results.push({ ms: probeMs, tags: { probe: true }, durationSec: r.durationSec });
+        } catch (e) {
+          break;
+        }
+      }
+      results.sort(function (a, b) { return a.ms - b.ms; });
+      renderArriveBy(results, arriveMs, nowMs);
+    }
+  }
+
+  function renderLeaveChart(rows, best, baseRow, baseIsNow) {
+    const list = $("leave-time-list");
+    list.textContent = "";
+    const ok = rows.filter(function (r) { return isFinite(r.durationSec); });
+    const maxDur = Math.max.apply(null, ok.map(function (r) { return r.durationSec; }).concat([1]));
+    const minDur = Math.min.apply(null, ok.map(function (r) { return r.durationSec; }).concat([maxDur]));
+    rows.forEach(function (r) {
+      const li = el("li", "leave-row" + (r === best ? " is-best" : ""));
+      const label = el("div", "leave-label");
+      const main = r.offsetMin === 0 ? (baseIsNow ? "Now" : "Chosen") : offsetLabel(r.offsetMin);
+      label.appendChild(el("span", "leave-offset", main));
+      label.appendChild(el("span", "leave-clock", formatDayPrefix(r.ms) + formatClock(r.ms)));
+      li.appendChild(label);
+
+      const barWrap = el("div", "leave-bar-wrap");
+      const bar = el("div", "leave-bar");
+      if (isFinite(r.durationSec)) {
+        // Scale so differences are visible: baseline at 60% of the shortest.
+        const floor = minDur * 0.6;
+        const pct = maxDur > floor ? 20 + 80 * (r.durationSec - floor) / (maxDur - floor) : 100;
+        bar.style.width = Math.max(20, Math.min(100, pct)).toFixed(1) + "%";
+      } else {
+        bar.style.width = "0%";
+      }
+      barWrap.appendChild(bar);
+      li.appendChild(barWrap);
+
+      const val = el("div", "leave-value");
+      val.appendChild(el("span", "leave-dur", isFinite(r.durationSec) ? formatDuration(r.durationSec) : "—"));
+      if (r === best) {
+        val.appendChild(el("span", "leave-badge", "Best"));
+      } else if (baseRow && isFinite(baseRow.durationSec) && isFinite(r.durationSec)) {
+        const d = r.durationSec - baseRow.durationSec;
+        if (Math.round(d) !== 0) {
+          const t = el("span", "leave-delta" + (d < 0 ? " is-faster" : ""), (d < 0 ? "−" : "+") + formatPreciseDiff(d));
+          val.appendChild(t);
+        }
+      }
+      li.appendChild(val);
+      list.appendChild(li);
+    });
+  }
+
+  function endPunct(s) {
+    return /[.!?]$/.test(String(s)) ? "" : ".";
+  }
+
+  function renderArriveBy(results, arriveMs, nowMs) {
+    const box = $("arrive-by-result");
+    box.textContent = "";
+    box.hidden = false;
+    const ok = results.filter(function (r) { return isFinite(r.durationSec); })
+      .map(function (r) { return Object.assign({}, r, { arrivalMs: r.ms + r.durationSec * 1000 }); });
+    const target = formatDayPrefix(arriveMs) + formatClock(arriveMs);
+    const onTime = ok.filter(function (r) { return r.arrivalMs <= arriveMs + 30000; });
+    const title = el("p", "arrive-title");
+    const detail = el("p", "arrive-detail");
+    if (onTime.length) {
+      onTime.sort(function (a, b) { return b.ms - a.ms; });
+      const latest = onTime[0];
+      const isNow = latest.ms - nowMs <= 60000;
+      title.textContent = isNow
+        ? "Leave now to arrive by " + target + endPunct(target)
+        : "Leave by " + formatDayPrefix(latest.ms) + formatClock(latest.ms) + " to arrive by " + target + endPunct(target);
+      const slack = (arriveMs - latest.arrivalMs) / 1000;
+      detail.textContent = "Drive about " + formatDuration(latest.durationSec) + " with traffic, arriving around " +
+        formatClock(latest.arrivalMs) + (slack >= 60 ? " (" + formatPreciseDiff(slack) + " spare)" : "") +
+        ". Based on " + ok.length + " sampled departure times.";
+    } else if (ok.length) {
+      ok.sort(function (a, b) { return a.arrivalMs - b.arrivalMs; });
+      const earliest = ok[0];
+      const late = (earliest.arrivalMs - arriveMs) / 1000;
+      title.textContent = "You may not make it by " + target + endPunct(target);
+      detail.textContent = "The earliest sampled arrival is about " + formatClock(earliest.arrivalMs) +
+        " (leaving " + formatClock(earliest.ms) + "), " + formatPreciseDiff(late) + " late.";
+    } else {
+      title.textContent = "Couldn't check arrival times right now.";
+    }
+    box.appendChild(title);
+    if (detail.textContent) box.appendChild(detail);
+  }
+
+  /* ---------------- Install hint (iOS Safari) ---------------- */
+
+  function setupInstallHint() {
+    const hint = $("install-hint");
+    if (!hint) return;
+    const ua = navigator.userAgent || "";
+    const isIOS = /iP(hone|ad|od)/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    const isOtherIOSBrowser = /CriOS|FxiOS|EdgiOS|OPiOS/.test(ua);
+    let standalone = false;
+    try {
+      standalone = navigator.standalone === true || (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
+    } catch (e) { /* ignore */ }
+    const dismissed = loadJSON(STORE_INSTALL_HINT, false) === true;
+    if (isIOS && !isOtherIOSBrowser && !standalone && !dismissed) {
+      hint.hidden = false;
+    }
+    const close = $("install-dismiss");
+    if (close) {
+      close.addEventListener("click", function () {
+        hint.hidden = true;
+        saveJSON(STORE_INSTALL_HINT, true);
+      });
+    }
+  }
+
+  /* ---------------- Service worker ---------------- */
+
+  function registerServiceWorker() {
+    if (!("serviceWorker" in navigator)) return;
+    window.addEventListener("load", function () {
+      navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).catch(function () { /* offline support unavailable */ });
+    });
+  }
+
+  /* ---------------- Wiring ---------------- */
+
+  function bindExtras() {
+    const swap = $("swap-btn");
+    if (swap) swap.addEventListener("click", swapEndpoints);
+    const add = $("fav-add");
+    if (add) add.addEventListener("click", function () { openFavSheet(null); });
+    const clear = $("recent-clear");
+    if (clear) {
+      clear.addEventListener("click", function () {
+        x.recents = [];
+        saveJSON(STORE_RECENTS, x.recents);
+        renderRecents();
+      });
+    }
+    ["mode-leave", "mode-arrive"].forEach(function (id) {
+      const b = $(id);
+      if (b) b.addEventListener("click", function () { setTimeMode(b.dataset.mode); hideError(); });
+    });
+    document.querySelectorAll("[data-close-sheet]").forEach(function (b) {
+      b.addEventListener("click", closeFavSheet);
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") closeFavSheet();
+    });
+    ["from", "to", "location", "keep"].forEach(function (s) {
+      const b = $("fav-src-" + s);
+      if (!b) return;
+      b.addEventListener("click", function () {
+        setSheetSource(s);
+        if (s === "location" && !x.sheet.location) {
+          $("fav-src-location-sub").textContent = "Locating…";
+          getPositionPromise().then(function (loc) {
+            x.sheet.location = loc;
+            $("fav-src-location-sub").textContent = loc.lat.toFixed(5) + ", " + loc.lng.toFixed(5);
+          }).catch(function (err) {
+            $("fav-src-location-sub").textContent = "Tap to use GPS";
+            setSheetError((err && err.userMessage) || "Your location is unavailable.");
+          });
+        }
+      });
+    });
+    const custom = $("fav-custom-label");
+    if (custom) {
+      custom.addEventListener("input", function () {
+        if (custom.value.trim()) {
+          x.sheet.label = "";
+          renderLabelChoices();
+        }
+      });
+    }
+    const save = $("fav-save");
+    if (save) save.addEventListener("click", saveFavouriteFromSheet);
+    const del = $("fav-delete");
+    if (del) del.addEventListener("click", deleteFavouriteFromSheet);
+  }
+
+  function initExtras(PlaceAutocompleteElement) {
+    loadStores();
+    bindExtras();
+    setupSearchAutocomplete(PlaceAutocompleteElement);
+    renderFavChips();
+    renderFavList();
+    renderRecents();
+    setTimeMode("leave");
+    setupInstallHint();
+    registerServiceWorker();
   }
 
   /* ---------------- Init ---------------- */
@@ -901,6 +1980,8 @@
       markerLib = null;
     }
     state.MarkerCtor = (markerLib && markerLib.Marker) || google.maps.Marker || null;
+    state.AdvancedMarker = (markerLib && markerLib.AdvancedMarkerElement) || null;
+    state.PinElement = (markerLib && markerLib.PinElement) || null;
 
     try {
       state.map = new mapsLib.Map(dom.map, {
@@ -909,7 +1990,8 @@
         disableDefaultUI: true,
         zoomControl: true,
         gestureHandling: "greedy",
-        clickableIcons: false
+        clickableIcons: false,
+        mapId: "DEMO_MAP_ID" // enables AdvancedMarkerElement
       });
     } catch (e) {
       showError("The map couldn't be displayed. Please reload the page.");
@@ -929,6 +2011,7 @@
     }
 
     state.ready = true;
+    try { initExtras(PAE); } catch (e) { /* extras are non-essential */ }
   }
 
   if (document.readyState === "loading") {

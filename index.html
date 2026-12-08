@@ -32,6 +32,15 @@
       <p class="app-subtitle">Live traffic · Greater Toronto</p>
     </header>
 
+    <div id="install-hint" class="install-hint" role="note" hidden>
+      <svg class="install-icon" viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false">
+        <path d="M12 3v12M12 3l-4 4M12 3l4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M6 10H5v10h14V10h-1" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <p class="install-text"><strong>Use it like an iPhone app:</strong> tap the <strong>Share</strong> button in Safari, then <strong>Add to Home Screen</strong>.</p>
+      <button type="button" id="install-dismiss" class="install-close" aria-label="Dismiss install hint">&times;</button>
+    </div>
+
     <form id="route-form" class="card form-card" novalidate autocomplete="off">
       <div class="field">
         <div class="field-head">
@@ -49,6 +58,17 @@
         </div>
         <div id="from-box" class="ac-box" aria-labelledby="from-label"></div>
         <p id="from-status" class="field-status" hidden></p>
+        <div id="from-chips" class="chips-row" role="group" aria-label="Favourites for start"></div>
+      </div>
+
+      <div class="swap-row">
+        <span class="swap-line" aria-hidden="true"></span>
+        <button type="button" id="swap-btn" class="swap-btn" aria-label="Swap start and destination" title="Swap start and destination">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false">
+            <path d="M8 4v14M8 18l-3.5-3.5M8 18l3.5-3.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M16 20V6M16 6l-3.5 3.5M16 6l3.5 3.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
       </div>
 
       <div class="field">
@@ -56,12 +76,17 @@
           <span class="field-label" id="to-label">To</span>
         </div>
         <div id="to-box" class="ac-box" aria-labelledby="to-label"></div>
+        <div id="to-chips" class="chips-row" role="group" aria-label="Favourites for destination"></div>
       </div>
 
       <div class="field">
-        <label class="field-label" for="depart">Depart at <span class="optional">(optional)</span></label>
+        <div class="segmented" role="radiogroup" aria-label="Time option">
+          <button type="button" class="seg-btn is-active" id="mode-leave" role="radio" aria-checked="true" data-mode="leave">Leave at</button>
+          <button type="button" class="seg-btn" id="mode-arrive" role="radio" aria-checked="false" data-mode="arrive">Arrive by</button>
+        </div>
+        <label class="sr-only" for="depart">Time</label>
         <input type="datetime-local" id="depart" name="depart" class="text-input" aria-describedby="depart-hint">
-        <p id="depart-hint" class="hint">Leave empty to use current traffic</p>
+        <p id="depart-hint" class="hint">Optional. Leave empty to use current traffic.</p>
       </div>
 
       <div class="toggles">
@@ -98,6 +123,33 @@
       <span>Open in Google Maps</span>
     </a>
 
+    <section id="leave-time" class="card panel leave-time" aria-labelledby="leave-time-heading" hidden>
+      <div class="panel-head">
+        <h2 id="leave-time-heading">Best time to leave</h2>
+        <span id="leave-time-status" class="panel-status"></span>
+      </div>
+      <p id="leave-time-summary" class="leave-summary"></p>
+      <div id="arrive-by-result" class="arrive-result" hidden></div>
+      <ol id="leave-time-list" class="leave-list" aria-label="Drive time by departure time"></ol>
+      <p class="hint leave-note">Predicted with Google traffic for each departure time. Later departures rely more on typical traffic patterns.</p>
+    </section>
+
+    <section id="favourites" class="card panel" aria-labelledby="fav-heading">
+      <div class="panel-head">
+        <h2 id="fav-heading">Favourites</h2>
+        <button type="button" id="fav-add" class="link-btn">+ Add</button>
+      </div>
+      <ul id="fav-list" class="ios-list"></ul>
+    </section>
+
+    <section id="recents" class="card panel" aria-labelledby="recent-heading" hidden>
+      <div class="panel-head">
+        <h2 id="recent-heading">Recent trips</h2>
+        <button type="button" id="recent-clear" class="link-btn">Clear</button>
+      </div>
+      <ul id="recent-list" class="ios-list"></ul>
+    </section>
+
     <div class="map-wrap">
       <div id="map" class="map" aria-label="Route map" role="region"></div>
     </div>
@@ -106,6 +158,39 @@
       <p>Times include live or predicted traffic from Google. Route data © Google.</p>
     </footer>
   </main>
+
+  <div id="fav-sheet" class="sheet" hidden>
+    <div class="sheet-backdrop" data-close-sheet></div>
+    <div class="sheet-panel" role="dialog" aria-modal="true" aria-labelledby="fav-sheet-title">
+      <div class="sheet-grabber" aria-hidden="true"></div>
+      <h2 id="fav-sheet-title" class="sheet-title">Save favourite</h2>
+
+      <div class="sheet-group">
+        <span class="sheet-label">Label</span>
+        <div id="fav-label-choices" class="label-choices" role="radiogroup" aria-label="Favourite label"></div>
+        <input type="text" id="fav-custom-label" class="text-input" placeholder="Custom label" maxlength="30" autocomplete="off" enterkeyhint="done">
+      </div>
+
+      <div class="sheet-group">
+        <span class="sheet-label">Place</span>
+        <div class="place-source" role="radiogroup" aria-label="Which place to save">
+          <button type="button" class="source-btn" id="fav-src-from" data-source="from" role="radio" aria-checked="false"><span class="source-title">From field</span><span class="source-sub" id="fav-src-from-sub"></span></button>
+          <button type="button" class="source-btn" id="fav-src-to" data-source="to" role="radio" aria-checked="false"><span class="source-title">To field</span><span class="source-sub" id="fav-src-to-sub"></span></button>
+          <button type="button" class="source-btn" id="fav-src-location" data-source="location" role="radio" aria-checked="false"><span class="source-title">My current location</span><span class="source-sub" id="fav-src-location-sub"></span></button>
+          <button type="button" class="source-btn" id="fav-src-keep" data-source="keep" role="radio" aria-checked="false" hidden><span class="source-title">Keep saved place</span><span class="source-sub" id="fav-src-keep-sub"></span></button>
+        </div>
+        <div id="fav-search-box" class="ac-box sheet-search"></div>
+      </div>
+
+      <p id="fav-sheet-error" class="sheet-error" role="alert" hidden></p>
+
+      <div class="sheet-actions">
+        <button type="button" id="fav-save" class="btn btn-primary">Save</button>
+        <button type="button" id="fav-delete" class="btn btn-danger" hidden>Delete favourite</button>
+        <button type="button" class="btn btn-plain" data-close-sheet>Cancel</button>
+      </div>
+    </div>
+  </div>
 
   <noscript>
     <p class="noscript">Fastest Route needs JavaScript enabled.</p>
