@@ -1795,8 +1795,8 @@
         : "Leave by " + formatDayPrefix(latest.ms) + formatClock(latest.ms) + " to arrive by " + target + endPunct(target);
       const slack = (arriveMs - latest.arrivalMs) / 1000;
       detail.textContent = "Drive about " + formatDuration(latest.durationSec) + " with traffic, arriving around " +
-        formatClock(latest.arrivalMs) + (slack >= 60 ? " (" + formatPreciseDiff(slack) + " spare)" : "") +
-        ". Based on " + ok.length + " sampled departure times.";
+        formatClock(latest.arrivalMs) + (slack >= 60 ? " (" + formatPreciseDiff(slack) + " spare)" : endPunct(formatClock(latest.arrivalMs))) +
+        " Based on " + ok.length + " sampled departure times.";
     } else if (ok.length) {
       ok.sort(function (a, b) { return a.arrivalMs - b.arrivalMs; });
       const earliest = ok[0];
