@@ -2094,18 +2094,115 @@
     return node;
   }
 
+  function pixelDistance(a, b) {
+    try {
+      const proj = state.map.getProjection && state.map.getProjection();
+      const zoom = state.map.getZoom();
+      if (!proj || !isFinite(zoom)) return Infinity;
+      const pa = proj.fromLatLngToPoint(new google.maps.LatLng(a.lat, a.lng));
+      const pb = proj.fromLatLngToPoint(new google.maps.LatLng(b.lat, b.lng));
+      const scale = Math.pow(2, zoom);
+      return Math.hypot((pa.x - pb.x) * scale, (pa.y - pb.y) * scale);
+    } catch (e) {
+      return Infinity;
+    }
+  }
+
+  function isAddedStop(r) {
+    return state.stops.some(function (st) {
+      return (st.placeId && st.placeId === r.placeId) ||
+        (st.location && r.location && Math.abs(st.location.lat - r.location.lat) < 1e-5 && Math.abs(st.location.lng - r.location.lng) < 1e-5);
+    });
+  }
+
+  let categoryRedrawTimer = null;
+  function scheduleCategoryMarkerRedraw() {
+    if (categoryRedrawTimer) clearTimeout(categoryRedrawTimer);
+    categoryRedrawTimer = setTimeout(function () {
+      categoryRedrawTimer = null;
+      if (v3.stopResults && v3.stopResults.length) drawStopMarkers(v3.stopResults);
+    }, 250);
+  }
+
+  let categoryZoomBound = false;
+  function bindCategoryZoomRedraw() {
+    if (categoryZoomBound || !state.map) return;
+    try {
+      state.map.addListener("zoom_changed", scheduleCategoryMarkerRedraw);
+      state.map.addListener("idle", scheduleCategoryMarkerRedraw);
+      categoryZoomBound = true;
+    } catch (e) { /* ignore */ }
+  }
+
+  function pixelDelta(from, to) {
+    try {
+      const proj = state.map.getProjection && state.map.getProjection();
+      const zoom = state.map.getZoom();
+      if (!proj || !isFinite(zoom)) return null;
+      const pa = proj.fromLatLngToPoint(new google.maps.LatLng(from.lat, from.lng));
+      const pb = proj.fromLatLngToPoint(new google.maps.LatLng(to.lat, to.lng));
+      const scale = Math.pow(2, zoom);
+      return { dx: (pb.x - pa.x) * scale, dy: (pb.y - pa.y) * scale };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** Moves a category marker's content aside if it would cover the A/B pins or numbered stops. */
+  function spreadCategoryMarker(node, pos, occupied) {
+    const MIN = 40;
+    const rel = occupied.map(function (o) { return pixelDelta(pos, o); }).filter(function (d) {
+      return d && Math.hypot(d.dx, d.dy) < 70;
+    });
+    if (!rel.length) return;
+    const candidates = [[-48, 0], [48, 0], [0, -54], [0, 46], [-42, -42], [42, -42], [-42, 38], [42, 38], [-84, 0], [84, 0]];
+    let best = null;
+    let bestScore = -Infinity;
+    candidates.forEach(function (c, i) {
+      let minD = Infinity;
+      rel.forEach(function (d) { minD = Math.min(minD, Math.hypot(d.dx - c[0], d.dy - c[1])); });
+      if (minD >= MIN) {
+        // First candidate (in preference order) that clears every nearby pin wins.
+        if (best === null || bestScore < MIN) { best = c; bestScore = Math.max(bestScore, MIN); }
+        return;
+      }
+      if ((best === null || bestScore < MIN) && minD > bestScore) { best = c; bestScore = minD; }
+    });
+    if (best) {
+      node.style.transform = "translate(" + best[0] + "px, " + best[1] + "px)";
+      node.classList.add("is-offset");
+    }
+  }
+
+  function occupiedMapPoints() {
+    const pts = [];
+    const route = selectedRoute() || state.routes[0];
+    if (route && route.path && route.path.length) {
+      pts.push(toLatLngLiteral(route.path[0]));
+      pts.push(toLatLngLiteral(route.path[route.path.length - 1]));
+    }
+    state.stops.forEach(function (st) { if (st.location) pts.push(st.location); });
+    return pts.filter(Boolean);
+  }
+
   function drawStopMarkers(results) {
     clearStopMarkers();
     if (!state.map) return;
+    bindCategoryZoomRedraw();
+    const occupied = occupiedMapPoints();
     const cat = STOP_CATEGORIES[v3.stopCategory];
     results.forEach(function (r, idx) {
       if (!r.location) return;
+      // Places already added as stops are shown by the numbered stop pins.
+      if (isAddedStop(r)) return;
       try {
         if (state.AdvancedMarker) {
+          const node = makeStopMarkerContent(cat, idx);
+          spreadCategoryMarker(node, r.location, occupied);
           const m = new state.AdvancedMarker({
             position: r.location,
             map: state.map,
-            content: makeStopMarkerContent(cat, idx),
+            content: node,
             title: r.name,
             zIndex: 15
           });
@@ -2368,6 +2465,7 @@
       drawRoutes(routes);
       renderResults(routes, ld.date || null, ld.arriveBy || null);
       selectRoute(0, false);
+      recordRecentTrip(state.lastOrigin, state.lastDestination, state.stops);
       renderStopBanner();
       onRouteComputedExtras();
       runLeaveComparison({
