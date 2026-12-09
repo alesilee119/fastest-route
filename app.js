@@ -14,7 +14,11 @@
     "routes.polyline.encodedPolyline",
     "routes.description",
     "routes.routeLabels",
-    "routes.warnings"
+    "routes.warnings",
+    "routes.legs.duration",
+    "routes.legs.staticDuration",
+    "routes.legs.distanceMeters",
+    "routes.legs.endLocation"
   ].join(",");
   const REQUEST_TIMEOUT_MS = 20000;
 
@@ -422,8 +426,7 @@
   }
 
   function stopToWaypoint(stop) {
-    if (stop.placeId) return { placeId: stop.placeId };
-    return { location: { latLng: { latitude: stop.location.lat, longitude: stop.location.lng } } };
+    return endpointToWaypoint(stop);
   }
   // Expose for inspection/debugging (contains no secrets).
   window.buildRoutesRequest = buildRoutesRequest;
@@ -531,7 +534,18 @@
         labels: Array.isArray(r.routeLabels) ? r.routeLabels : [],
         warnings: Array.isArray(r.warnings) ? r.warnings.filter(function (w) { return typeof w === "string" && w; }) : [],
         path: path,
-        encodedPolyline: (r.polyline && r.polyline.encodedPolyline) || ""
+        encodedPolyline: (r.polyline && r.polyline.encodedPolyline) || "",
+        legs: (Array.isArray(r.legs) ? r.legs : []).map(function (lg) {
+          lg = lg || {};
+          const endLL = lg.endLocation && lg.endLocation.latLng
+            ? { lat: lg.endLocation.latLng.latitude, lng: lg.endLocation.latLng.longitude } : null;
+          return {
+            durationSec: parseDurationSeconds(lg.duration),
+            staticSec: parseDurationSeconds(lg.staticDuration),
+            distanceMeters: typeof lg.distanceMeters === "number" ? lg.distanceMeters : NaN,
+            endLocation: endLL
+          };
+        })
       });
     });
     list.sort(function (a, b) { return a.durationSec - b.durationSec; });
@@ -627,6 +641,34 @@
       }
     }
 
+    // Numbered stop markers (1..n) at the end of each intermediate leg.
+    const selected = routes[state.selectedIndex] && routes[state.selectedIndex].legs ? routes[state.selectedIndex] : ref;
+    if (selected && selected.legs && selected.legs.length > 1 && state.stops.length) {
+      const nStops = Math.min(state.stops.length, selected.legs.length - 1);
+      for (let k = 0; k < nStops; k++) {
+        const st = state.stops[k] || {};
+        const pos = (st.location && isFinite(st.location.lat)) ? st.location : selected.legs[k].endLocation;
+        if (!pos) continue;
+        try {
+          const content = document.createElement("div");
+          content.className = "route-stop-pin";
+          content.textContent = String(k + 1);
+          if (state.AdvancedMarker) {
+            state.markers.push(new state.AdvancedMarker({
+              position: pos, map: state.map, content: content,
+              title: "Stop " + (k + 1) + (st.name ? ": " + st.name : ""), zIndex: 18
+            }));
+          } else if (state.MarkerCtor) {
+            state.markers.push(new state.MarkerCtor({
+              position: pos, map: state.map,
+              label: { text: String(k + 1), color: "#ffffff", fontWeight: "700" },
+              title: "Stop " + (k + 1), zIndex: 18
+            }));
+          }
+        } catch (e) { /* markers optional */ }
+      }
+    }
+
     if (hasPoints) {
       try {
         state.map.fitBounds(bounds, 48);
@@ -685,6 +727,25 @@
 
       if (route.description) {
         btn.appendChild(el("p", "route-desc", "via " + route.description));
+      }
+
+      if (route.legs && route.legs.length > 1 && state.stops.length) {
+        const legsList = el("ol", "route-legs");
+        const points = [shortName(endpointName(state.lastOrigin || {}))]
+          .concat(state.stops.map(function (st, i) { return shortName(st.name || endpointName(st)); }))
+          .concat([shortName(endpointName(state.lastDestination || {}))]);
+        route.legs.forEach(function (lg, i) {
+          const li2 = el("li", "route-leg");
+          li2.appendChild(el("span", "route-leg-num", String(i + 1)));
+          const from = points[i] || "";
+          const to = points[i + 1] || "";
+          li2.appendChild(el("span", "route-leg-name", from && to ? from + " → " + to : "Leg " + (i + 1)));
+          const t = isFinite(lg.durationSec) ? formatDuration(lg.durationSec) : "";
+          const km = isFinite(lg.distanceMeters) ? " · " + formatKm(lg.distanceMeters) : "";
+          li2.appendChild(el("span", "route-leg-time", t + km));
+          legsList.appendChild(li2);
+        });
+        btn.appendChild(legsList);
       }
 
       if (isFinite(route.staticSec)) {
@@ -774,7 +835,7 @@
     parts.push("travelmode=driving");
     if (stops && stops.length) {
       parts.push("waypoints=" + stops.map(function (st) {
-        return encodeURIComponent(st.location.lat.toFixed(6) + "," + st.location.lng.toFixed(6));
+        return encodeURIComponent(endpointUrlValue(st));
       }).join("%7C"));
       if (stops.every(function (st) { return !!st.placeId; })) {
         parts.push("waypoint_place_ids=" + stops.map(function (st) { return encodeURIComponent(st.placeId); }).join("%7C"));
@@ -860,9 +921,12 @@
       }
     }
 
-    // A new search from the form starts without added stops unless it is a stop recompute.
-    if (!state.keepStops) state.stops = [];
-    state.keepStops = false;
+    // Stops come from the stop inputs between From and To (kept across searches).
+    const stopCheck = collectStopsFromInputs();
+    if (!stopCheck.ok) {
+      showError(stopCheck.message);
+      return;
+    }
     const body = buildRoutesRequest(origin, destination, {
       avoidTolls: dom.avoidTolls.checked,
       avoidHighways: dom.avoidHighways.checked,
@@ -883,7 +947,7 @@
       drawRoutes(routes);
       renderResults(routes, depart.date || null, arriveBy);
       selectRoute(0, false);
-      if (!state.stops.length) recordRecentTrip(origin, destination);
+      recordRecentTrip(origin, destination, state.stops);
       renderStopBanner();
       onRouteComputedExtras();
       runLeaveComparison({
@@ -1060,6 +1124,7 @@
     const bText = b ? (readElementText(state.toEl, null) || endpointName(b)) : "";
     if (b) applyEndpointToField("from", b, bText); else clearField("from");
     if (a) applyEndpointToField("to", a, aText); else clearField("to");
+    if (state.stopFields.length) restoreStopFields(snapshotStopFields().reverse());
     const btn = $("swap-btn");
     if (btn) {
       btn.classList.remove("spin-once");
@@ -1430,13 +1495,19 @@
     return endpointName(ep);
   }
 
-  function recordRecentTrip(origin, destination) {
+  function recordRecentTrip(origin, destination, stops) {
     const o = cleanEndpoint(origin);
     const d = cleanEndpoint(destination);
     if (!o || !d) return;
-    const key = endpointKey(o) + ">" + endpointKey(d);
+    const stopList = (stops || []).map(function (st) {
+      const c = cleanEndpoint(st);
+      if (c && st.name) c.name = st.name;
+      return c;
+    }).filter(Boolean);
+    const key = [endpointKey(o)].concat(stopList.map(endpointKey)).concat([endpointKey(d)]).join(">");
     x.recents = x.recents.filter(function (r) {
-      return endpointKey(r.origin) + ">" + endpointKey(r.destination) !== key;
+      const rs = Array.isArray(r.stops) ? r.stops : [];
+      return [endpointKey(r.origin)].concat(rs.map(endpointKey)).concat([endpointKey(r.destination)]).join(">") !== key;
     });
     x.recents.unshift({
       id: uid(),
@@ -1444,6 +1515,7 @@
       originName: displayNameFor("from", origin),
       destination: d,
       destinationName: displayNameFor("to", destination),
+      stops: stopList,
       ts: Date.now()
     });
     x.recents = x.recents.slice(0, MAX_RECENTS);
@@ -1486,7 +1558,9 @@
       const text = el("div", "row-text");
       const oName = r.originName || endpointName(r.origin);
       const dName = r.destinationName || endpointName(r.destination);
-      text.appendChild(el("span", "row-title", shortName(oName) + " → " + shortName(dName)));
+      const rStops = Array.isArray(r.stops) ? r.stops : [];
+      const mid = rStops.map(function (st) { return shortName(st.name || endpointName(st)); });
+      text.appendChild(el("span", "row-title", [shortName(oName)].concat(mid).concat([shortName(dName)]).join(" → ")));
       text.appendChild(el("span", "row-sub", formatWhen(r.ts)));
       btn.appendChild(text);
       btn.appendChild(el("span", "row-chevron", "›"));
@@ -1501,6 +1575,7 @@
     hideError();
     applyEndpointToField("from", r.origin, r.originName || endpointName(r.origin));
     applyEndpointToField("to", r.destination, r.destinationName || endpointName(r.destination));
+    setStopInputsFromList(Array.isArray(r.stops) ? r.stops : []);
     if (dom.depart) dom.depart.value = "";
     scrollToForm();
     onFind(null);
@@ -1935,7 +2010,10 @@
   function initExtras(PlaceAutocompleteElement) {
     loadStores();
     bindExtras();
+    state.PAE = PlaceAutocompleteElement;
     setupSearchAutocomplete(PlaceAutocompleteElement);
+    const addBtn = $("add-stop-btn");
+    if (addBtn) addBtn.addEventListener("click", function () { hideError(); addStopInput(null); });
     renderFavChips();
     renderFavList();
     renderRecents();
@@ -2258,7 +2336,8 @@
       return;
     }
     const names = state.stops.map(function (st) { return st.name; }).join(", ");
-    let txt = "Stop added: " + names;
+    let txt = (state.stops.length > 1 ? state.stops.length + " stops: " : "Stop: ") +
+      state.stops.map(function (st, i) { return (state.stops.length > 1 ? (i + 1) + ". " : "") + (st.name || endpointName(st)); }).join(" · ");
     if (v3.baseline && state.routes.length) {
       const extra = state.routes[0].durationSec - v3.baseline.durationSec;
       if (isFinite(extra)) {
@@ -2316,16 +2395,44 @@
       const fastest = state.routes[0];
       v3.baseline = { durationSec: fastest.durationSec, distanceMeters: fastest.distanceMeters };
     }
-    // One added stop at a time: replace any previous stop.
-    state.stops = [{
+    // Append to the same stop list shown between From and To (up to MAX_STOPS).
+    if (state.stopFields.length >= MAX_STOPS) {
+      showError("You can add up to " + MAX_STOPS + " stops. Remove one to add another.");
+      return;
+    }
+    const st = {
       placeId: r.placeId || null,
-      location: r.location,
-      name: r.name
-    }];
+      location: r.location || null,
+      name: r.name,
+      text: r.address || r.name,
+      label: r.address || r.name
+    };
+    const entry = addStopInput({ endpoint: st, displayText: r.name }, { noFocus: true });
+    if (!entry) return;
+    collectStopsFromInputs();
+    rerenderStopResultsAdded();
     recomputeWithStops();
   }
 
+  /** If results are on screen, recompute the route after a stop is removed or reordered. */
+  function stopsChangedAfterResults() {
+    if (!state.lastOrigin || !state.lastDestination || !state.routes.length) {
+      collectStopsFromInputs();
+      return;
+    }
+    const check = collectStopsFromInputs();
+    if (!check.ok) return; // an empty stop row is being edited; wait for the next search
+    if (!state.stops.length) v3.baseline = null;
+    rerenderStopResultsAdded();
+    recomputeWithStops();
+  }
+
+  function rerenderStopResultsAdded() {
+    if (v3.stopResults && v3.stopResults.length) renderStopsList(v3.stopResults, STOP_CATEGORIES[v3.stopCategory]);
+  }
+
   function removeStops() {
+    setStopInputsFromList([]);
     state.stops = [];
     v3.baseline = null;
     recomputeWithStops();
@@ -2486,6 +2593,243 @@
     });
     const rm = $("stop-remove");
     if (rm) rm.addEventListener("click", removeStops);
+  }
+
+
+  /* ================= v4: typed stops between start and finish ================= */
+
+  const MAX_STOPS = 5;
+  state.stopFields = []; // [{ id, field: {selection,text,pending,seq,programmaticText}, el, row }]
+  state.PAE = null;
+
+  function makeStopFieldModel() {
+    return { selection: null, text: "", pending: null, seq: 0, programmaticText: null };
+  }
+
+  function addStopInput(prefill, opts) {
+    const container = $("stops-container");
+    if (!container) return null;
+    if (state.stopFields.length >= MAX_STOPS) {
+      showError("You can add up to " + MAX_STOPS + " stops.");
+      return null;
+    }
+    if (!state.PAE) {
+      showError("Address suggestions are still loading. Please try again in a moment.");
+      return null;
+    }
+    const entry = { id: uid(), field: makeStopFieldModel(), el: null, row: null };
+
+    const row = el("div", "stop-input-row");
+    const head = el("div", "stop-input-head");
+    const label = el("span", "field-label stop-input-label", "Stop");
+    head.appendChild(label);
+    const controls = el("div", "stop-input-controls");
+    const up = el("button", "icon-btn stop-up", "↑");
+    up.type = "button";
+    const down = el("button", "icon-btn stop-down", "↓");
+    down.type = "button";
+    const remove = el("button", "icon-btn stop-remove", "×");
+    remove.type = "button";
+    controls.appendChild(up);
+    controls.appendChild(down);
+    controls.appendChild(remove);
+    head.appendChild(controls);
+    row.appendChild(head);
+
+    const box = el("div", "ac-box stop-ac-box");
+    row.appendChild(box);
+    container.appendChild(row);
+    entry.row = row;
+
+    const options = { requestedRegion: "ca", locationBias: { center: GTA_CENTER, radius: BIAS_RADIUS_M } };
+    let ac;
+    try {
+      ac = new state.PAE(options);
+    } catch (e) {
+      ac = new state.PAE({});
+    }
+    try { ac.placeholder = "Stop address or place"; } catch (e) { /* ignore */ }
+    ac.setAttribute("placeholder", "Stop address or place");
+    ac.classList.add("place-ac");
+    box.appendChild(ac);
+    entry.el = ac;
+
+    const field = entry.field;
+    ac.addEventListener("gmp-select", async function (event) {
+      try {
+        const prediction = event && event.placePrediction;
+        if (!prediction || typeof prediction.toPlace !== "function") return;
+        const seq = ++field.seq;
+        const place = prediction.toPlace();
+        await place.fetchFields({ fields: ["displayName", "formattedAddress", "location", "id"] });
+        if (seq !== field.seq) return;
+        const lbl = place.formattedAddress || place.displayName || "";
+        field.selection = {
+          placeId: place.id || null,
+          location: toLatLngLiteral(place.location),
+          label: lbl,
+          text: lbl,
+          isCurrentLocation: false
+        };
+        field.text = lbl || field.text;
+        field.programmaticText = null;
+        hideError();
+      } catch (e) {
+        showError("Couldn't load details for that stop. Try selecting it again or type a full address.");
+      }
+    });
+    ac.addEventListener("input", function (event) {
+      if (field.programmaticText != null) {
+        if (readElementText(ac, event) === field.programmaticText) return;
+        field.programmaticText = null;
+      }
+      field.seq++;
+      field.pending = null;
+      field.selection = null;
+      const text = readElementText(ac, event);
+      if (text !== null) field.text = text;
+      hideError();
+    });
+
+    up.addEventListener("click", function () { moveStopInput(entry.id, -1); });
+    down.addEventListener("click", function () { moveStopInput(entry.id, 1); });
+    remove.addEventListener("click", function () { removeStopInput(entry.id); });
+
+    state.stopFields.push(entry);
+    if (prefill) {
+      setStopFieldEndpoint(entry, prefill.endpoint, prefill.displayText);
+    }
+    renumberStopInputs();
+    if (!prefill && !(opts && opts.noFocus)) {
+      try { ac.focus(); } catch (e) { /* ignore */ }
+    }
+    return entry;
+  }
+
+  function setStopFieldEndpoint(entry, ep, displayText) {
+    const field = entry.field;
+    field.seq++;
+    field.pending = null;
+    field.selection = {
+      placeId: ep.placeId || null,
+      location: ep.location ? { lat: ep.location.lat, lng: ep.location.lng } : null,
+      label: ep.label || ep.text || ep.name || "",
+      text: ep.text || ep.label || ep.name || "",
+      isCurrentLocation: false
+    };
+    const text = displayText || ep.name || endpointName(ep);
+    field.text = text;
+    field.programmaticText = text;
+    if (entry.el) setElementText(entry.el, text);
+  }
+
+  function renumberStopInputs() {
+    const container = $("stops-container");
+    state.stopFields.forEach(function (entry, i) {
+      const label = entry.row.querySelector(".stop-input-label");
+      if (label) label.textContent = state.stopFields.length > 1 ? "Stop " + (i + 1) : "Stop";
+      entry.el && entry.el.setAttribute("aria-label", "Stop " + (i + 1));
+      const up = entry.row.querySelector(".stop-up");
+      const down = entry.row.querySelector(".stop-down");
+      up.disabled = i === 0;
+      down.disabled = i === state.stopFields.length - 1;
+      up.hidden = state.stopFields.length < 2;
+      down.hidden = state.stopFields.length < 2;
+      up.setAttribute("aria-label", "Move stop " + (i + 1) + " up");
+      down.setAttribute("aria-label", "Move stop " + (i + 1) + " down");
+      entry.row.querySelector(".stop-remove").setAttribute("aria-label", "Remove stop " + (i + 1));
+      if (container && entry.row.parentNode === container) container.appendChild(entry.row); // keep DOM order = list order
+    });
+    const addBtn = $("add-stop-btn");
+    if (addBtn) {
+      const full = state.stopFields.length >= MAX_STOPS;
+      addBtn.disabled = full;
+      const t = addBtn.querySelector("span");
+      if (t) t.textContent = full ? "Max " + MAX_STOPS + " stops" : "Add stop";
+    }
+  }
+
+  function moveStopInput(id, dir) {
+    const i = state.stopFields.findIndex(function (e) { return e.id === id; });
+    const j = i + dir;
+    if (i < 0 || j < 0 || j >= state.stopFields.length) return;
+    const tmp = state.stopFields[i];
+    state.stopFields[i] = state.stopFields[j];
+    state.stopFields[j] = tmp;
+    renumberStopInputs();
+    stopsChangedAfterResults();
+  }
+
+  function removeStopInput(id) {
+    const i = state.stopFields.findIndex(function (e) { return e.id === id; });
+    if (i < 0) return;
+    const entry = state.stopFields[i];
+    try { entry.row.remove(); } catch (e) { /* ignore */ }
+    state.stopFields.splice(i, 1);
+    renumberStopInputs();
+    hideError();
+    stopsChangedAfterResults();
+  }
+
+  function resolveStopField(entry) {
+    const field = entry.field;
+    if (field.selection) {
+      const s = field.selection;
+      return {
+        placeId: s.placeId || null,
+        location: s.location || null,
+        text: s.text || s.label || field.text || "",
+        label: s.label || s.text || field.text || "",
+        isCurrentLocation: false
+      };
+    }
+    let text = readElementText(entry.el, null);
+    if (text === null) text = field.text;
+    text = (text || "").trim();
+    if (!text) return null;
+    return { placeId: null, location: null, text: text, label: text, isCurrentLocation: false };
+  }
+
+  /** Reads the stop inputs. Returns {ok:true} or {ok:false,message}. Also syncs state.stops. */
+  function collectStopsFromInputs() {
+    const stops = [];
+    for (let i = 0; i < state.stopFields.length; i++) {
+      const ep = resolveStopField(state.stopFields[i]);
+      if (!ep) {
+        state.stops = stops;
+        return { ok: false, message: "Stop " + (state.stopFields.length > 1 ? (i + 1) + " " : "") + "is empty. Enter a place or remove the stop." };
+      }
+      const shown = (readElementText(state.stopFields[i].el, null) || "").trim();
+      ep.name = shown || endpointName(ep);
+      stops.push(ep);
+    }
+    state.stops = stops;
+    return { ok: true };
+  }
+
+  function setStopInputsFromList(list) {
+    // Clear existing
+    state.stopFields.slice().forEach(function (e) { removeStopInput(e.id); });
+    (list || []).slice(0, MAX_STOPS).forEach(function (st) {
+      addStopInput({ endpoint: st, displayText: st.name || endpointName(st) }, { noFocus: true });
+    });
+  }
+
+  /** Snapshot stop fields (keeps order) for swap. */
+  function snapshotStopFields() {
+    return state.stopFields.map(function (entry) {
+      const ep = resolveStopField(entry);
+      const shown = (readElementText(entry.el, null) || "").trim();
+      return ep ? { endpoint: ep, displayText: shown || endpointName(ep) } : null;
+    });
+  }
+
+  function restoreStopFields(snaps) {
+    state.stopFields.slice().forEach(function (e) { removeStopInput(e.id); });
+    snaps.forEach(function (s) {
+      if (s) addStopInput(s, { noFocus: true });
+      else addStopInput(null, { noFocus: true });
+    });
   }
 
   /* ---------------- Init ---------------- */

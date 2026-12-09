@@ -61,7 +61,13 @@
         <div id="from-chips" class="chips-row" role="group" aria-label="Favourites for start"></div>
       </div>
 
-      <div class="swap-row">
+      <div id="stops-container" class="stops-container" aria-label="Stops"></div>
+
+      <div class="swap-row stops-actions-row">
+        <button type="button" id="add-stop-btn" class="add-stop-btn">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+          <span>Add stop</span>
+        </button>
         <span class="swap-line" aria-hidden="true"></span>
         <button type="button" id="swap-btn" class="swap-btn" aria-label="Swap start and destination" title="Swap start and destination">
           <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false">
@@ -125,7 +131,6 @@
 
     <div id="stop-banner" class="stop-banner" hidden>
       <span id="stop-banner-text" class="stop-banner-text"></span>
-      <button type="button" id="stop-remove" class="mini-btn">Remove stop</button>
     </div>
 
     <section id="stops" class="card panel stops" aria-labelledby="stops-heading" hidden>

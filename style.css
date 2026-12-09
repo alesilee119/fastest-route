@@ -1507,3 +1507,166 @@ a.mini-btn {
 .weather-arrival-icon {
   font-size: 1.3rem;
 }
+
+/* ---------- v4: typed stops between start and destination ---------- */
+
+.stops-actions-row {
+  justify-content: space-between;
+}
+
+.add-stop-btn {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 0 14px 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--primary);
+  font: inherit;
+  font-size: 0.95rem;
+  font-weight: 650;
+  box-shadow: 0 1px 3px rgba(16, 24, 40, 0.10);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.add-stop-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.stops-container:empty {
+  display: none;
+}
+
+.stops-container {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.stop-input-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 10px 10px 12px;
+  border-left: 3px solid #f29900;
+  border-radius: 10px;
+  background: #fffaf0;
+}
+
+.stop-input-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 32px;
+}
+
+.stop-input-label {
+  color: #a35f00;
+  font-size: 0.9rem;
+}
+
+.stop-input-controls {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.icon-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: #fff;
+  color: #333;
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.stop-remove {
+  color: #d93025;
+  font-size: 22px;
+}
+
+.stop-ac-box {
+  z-index: 5;
+}
+
+/* Numbered stop pin on the map (tip sits on the stop location) */
+.route-stop-pin {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: #f29900;
+  color: #fff;
+  border: 2px solid #fff;
+  font-size: 14px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+  transform: translateY(-14px);
+}
+
+/* Per-leg breakdown in the route card */
+.route-legs {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 8px 0 0;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.route-leg {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.88rem;
+  color: var(--muted);
+}
+
+.route-leg-num {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #fff3e0;
+  color: #a35f00;
+  font-size: 11px;
+  font-weight: 750;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.route-leg-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #333;
+}
+
+.route-leg-time {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+}
