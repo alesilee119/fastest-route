@@ -38,6 +38,9 @@
     overlays: [],
     markers: [],
     lastOrigin: null,
+    stops: [],
+    keepStops: false,
+    lastDepart: null,
     lastDestination: null,
     abort: null
   };
@@ -411,7 +414,16 @@
       }
     };
     if (opts.departureTime) body.departureTime = opts.departureTime;
+    if (opts.intermediates && opts.intermediates.length) {
+      body.intermediates = opts.intermediates.map(stopToWaypoint);
+      body.computeAlternativeRoutes = false; // alternatives aren't returned with waypoints
+    }
     return body;
+  }
+
+  function stopToWaypoint(stop) {
+    if (stop.placeId) return { placeId: stop.placeId };
+    return { location: { latLng: { latitude: stop.location.lat, longitude: stop.location.lng } } };
   }
   // Expose for inspection/debugging (contains no secrets).
   window.buildRoutesRequest = buildRoutesRequest;
@@ -518,7 +530,8 @@
         description: typeof r.description === "string" ? r.description : "",
         labels: Array.isArray(r.routeLabels) ? r.routeLabels : [],
         warnings: Array.isArray(r.warnings) ? r.warnings.filter(function (w) { return typeof w === "string" && w; }) : [],
-        path: path
+        path: path,
+        encodedPolyline: (r.polyline && r.polyline.encodedPolyline) || ""
       });
     });
     list.sort(function (a, b) { return a.durationSec - b.durationSec; });
@@ -716,6 +729,7 @@
 
   function selectRoute(idx, fromMap) {
     if (idx < 0 || idx >= state.routes.length) return;
+    const changed = state.selectedIndex !== idx;
     state.selectedIndex = idx;
     const cards = dom.routeList.querySelectorAll(".route-card");
     cards.forEach(function (card, i) {
@@ -725,6 +739,7 @@
     });
     styleOverlays();
     updateMapsLink();
+    if (changed) onSelectedRouteChangedExtras();
     if (fromMap && cards[idx] && !isMobileLayout()) {
       try {
         cards[idx].scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "nearest" });
@@ -746,7 +761,7 @@
     return "";
   }
 
-  function buildMapsUrl(origin, destination, via) {
+  function buildMapsUrl(origin, destination, via, stops) {
     const parts = ["api=1"];
     parts.push("origin=" + encodeURIComponent(endpointUrlValue(origin)));
     if (origin.placeId && !origin.isCurrentLocation) {
@@ -757,7 +772,14 @@
       parts.push("destination_place_id=" + encodeURIComponent(destination.placeId));
     }
     parts.push("travelmode=driving");
-    if (via) {
+    if (stops && stops.length) {
+      parts.push("waypoints=" + stops.map(function (st) {
+        return encodeURIComponent(st.location.lat.toFixed(6) + "," + st.location.lng.toFixed(6));
+      }).join("%7C"));
+      if (stops.every(function (st) { return !!st.placeId; })) {
+        parts.push("waypoint_place_ids=" + stops.map(function (st) { return encodeURIComponent(st.placeId); }).join("%7C"));
+      }
+    } else if (via) {
       parts.push("waypoints=" + encodeURIComponent(via.lat.toFixed(6) + "," + via.lng.toFixed(6)));
     }
     return "https://www.google.com/maps/dir/?" + parts.join("&");
@@ -771,7 +793,7 @@
     if (state.selectedIndex > 0 && route && route.path && route.path.length > 2) {
       via = toLatLngLiteral(route.path[Math.floor(route.path.length / 2)]);
     }
-    dom.openGmaps.href = buildMapsUrl(state.lastOrigin, state.lastDestination, via);
+    dom.openGmaps.href = buildMapsUrl(state.lastOrigin, state.lastDestination, via, state.stops);
     dom.openGmaps.setAttribute(
       "aria-label",
       "Open " + (state.selectedIndex === 0 ? "fastest route" : "alternative " + state.selectedIndex) + " in Google Maps (opens in a new tab)"
@@ -838,11 +860,16 @@
       }
     }
 
+    // A new search from the form starts without added stops unless it is a stop recompute.
+    if (!state.keepStops) state.stops = [];
+    state.keepStops = false;
     const body = buildRoutesRequest(origin, destination, {
       avoidTolls: dom.avoidTolls.checked,
       avoidHighways: dom.avoidHighways.checked,
-      departureTime: depart.departureTime
+      departureTime: depart.departureTime,
+      intermediates: state.stops
     });
+    state.lastDepart = { departureTime: depart.departureTime || null, date: depart.date || null, arriveBy: arriveBy || null };
 
     setBusy(true);
     try {
@@ -856,7 +883,9 @@
       drawRoutes(routes);
       renderResults(routes, depart.date || null, arriveBy);
       selectRoute(0, false);
-      recordRecentTrip(origin, destination);
+      if (!state.stops.length) recordRecentTrip(origin, destination);
+      renderStopBanner();
+      onRouteComputedExtras();
       runLeaveComparison({
         origin: origin,
         destination: destination,
@@ -1569,6 +1598,7 @@
       avoidHighways: dom.avoidHighways.checked
     };
     if (departMs - nowMs > 60000) opts.departureTime = new Date(departMs).toISOString();
+    if (state.stops && state.stops.length) opts.intermediates = state.stops;
     const body = buildRoutesRequest(origin, destination, opts);
     body.computeAlternativeRoutes = false;
     return body;
@@ -1914,6 +1944,550 @@
     registerServiceWorker();
   }
 
+
+  /* ================= v3: stops along the way + destination weather ================= */
+
+  const PLACES_SEARCH_URL = "https://places.googleapis.com/v1/places:searchText";
+  const PLACES_FIELD_MASK = [
+    "places.id",
+    "places.displayName",
+    "places.formattedAddress",
+    "places.rating",
+    "places.userRatingCount",
+    "places.currentOpeningHours.openNow",
+    "places.location",
+    "places.googleMapsUri",
+    "routingSummaries"
+  ].join(",");
+  const WEATHER_CURRENT_URL = "https://weather.googleapis.com/v1/currentConditions:lookup";
+  const WEATHER_HOURLY_URL = "https://weather.googleapis.com/v1/forecast/hours:lookup";
+  const STOP_CATEGORIES = {
+    gas: { label: "Gas", query: "gas station", emoji: "⛽" },
+    coffee: { label: "Coffee", query: "coffee", emoji: "☕" },
+    food: { label: "Food", query: "restaurant", emoji: "🍔" },
+    ev: { label: "EV charging", query: "EV charging station", emoji: "🔌" },
+    washroom: { label: "Washroom / rest stop", query: "public washroom OR rest stop", emoji: "🚻" }
+  };
+
+  const v3 = {
+    stopCategory: null,
+    stopsSeq: 0,
+    stopMarkers: [],
+    stopResults: [],
+    weatherSeq: 0,
+    weatherUnavailable: false,
+    baseline: null // { durationSec, distanceMeters } for the route without added stops
+  };
+
+  function selectedRoute() {
+    return state.routes && state.routes.length ? state.routes[state.selectedIndex] : null;
+  }
+
+  function routeEndpointLatLng(route, which) {
+    if (!route || !route.path || !route.path.length) return null;
+    const p = which === "start" ? route.path[0] : route.path[route.path.length - 1];
+    return toLatLngLiteral(p);
+  }
+
+  /* ---------------- Stops along the way ---------------- */
+
+  function setStopsMessage(text) {
+    const m = $("stops-message");
+    if (!m) return;
+    m.textContent = text || "";
+    m.hidden = !text;
+  }
+
+  function clearStopMarkers() {
+    v3.stopMarkers.forEach(function (m) {
+      try { if (typeof m.setMap === "function") m.setMap(null); else m.map = null; } catch (e) { /* ignore */ }
+    });
+    v3.stopMarkers = [];
+  }
+
+  function makeStopMarkerContent(cat, idx) {
+    const node = document.createElement("div");
+    node.className = "stop-marker";
+    node.textContent = (cat && cat.emoji ? cat.emoji : "📍");
+    const badge = document.createElement("span");
+    badge.className = "stop-marker-num";
+    badge.textContent = String(idx + 1);
+    node.appendChild(badge);
+    return node;
+  }
+
+  function drawStopMarkers(results) {
+    clearStopMarkers();
+    if (!state.map) return;
+    const cat = STOP_CATEGORIES[v3.stopCategory];
+    results.forEach(function (r, idx) {
+      if (!r.location) return;
+      try {
+        if (state.AdvancedMarker) {
+          const m = new state.AdvancedMarker({
+            position: r.location,
+            map: state.map,
+            content: makeStopMarkerContent(cat, idx),
+            title: r.name,
+            zIndex: 15
+          });
+          m.addEventListener("gmp-click", function () { highlightStop(idx, true); });
+          v3.stopMarkers.push(m);
+        } else if (state.MarkerCtor) {
+          const m = new state.MarkerCtor({
+            position: r.location,
+            map: state.map,
+            label: { text: String(idx + 1), color: "#ffffff", fontWeight: "700" },
+            title: r.name,
+            zIndex: 15
+          });
+          m.addListener("click", function () { highlightStop(idx, true); });
+          v3.stopMarkers.push(m);
+        }
+      } catch (e) { /* markers optional */ }
+    });
+  }
+
+  function highlightStop(idx, fromMap) {
+    const items = document.querySelectorAll("#stops-list .stop-item");
+    items.forEach(function (li, i) { li.classList.toggle("is-highlight", i === idx); });
+    if (fromMap && items[idx]) {
+      try { items[idx].scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (e) { /* ignore */ }
+    }
+    const r = v3.stopResults[idx];
+    if (r && r.location && state.map && fromMap === false) {
+      state.map.panTo(r.location);
+    }
+  }
+
+  function baselineForDetour(route) {
+    // Compare against the direct trip (without added stops) when we know it.
+    if (state.stops.length && v3.baseline) return v3.baseline;
+    return { durationSec: route.durationSec, distanceMeters: route.distanceMeters };
+  }
+
+  function detourInfo(summary, base) {
+    if (!summary || !Array.isArray(summary.legs) || summary.legs.length < 2) return null;
+    const l0 = summary.legs[0] || {};
+    const l1 = summary.legs[1] || {};
+    const d0 = parseDurationSeconds(l0.duration);
+    const d1 = parseDurationSeconds(l1.duration);
+    if (!isFinite(d0) || !isFinite(d1)) return null;
+    const totalSec = d0 + d1;
+    const totalM = (typeof l0.distanceMeters === "number" ? l0.distanceMeters : 0) +
+      (typeof l1.distanceMeters === "number" ? l1.distanceMeters : 0);
+    const out = { totalSec: totalSec, totalM: totalM, toStopSec: d0 };
+    if (base && isFinite(base.durationSec)) out.extraSec = totalSec - base.durationSec;
+    if (base && isFinite(base.distanceMeters) && totalM) out.extraM = totalM - base.distanceMeters;
+    return out;
+  }
+
+  function formatExtra(sec) {
+    if (!isFinite(sec)) return "";
+    const s = Math.round(sec);
+    if (s < 60) return s <= 30 ? "minimal detour" : "+" + s + " s";
+    return "+" + formatPreciseDiff(s);
+  }
+
+  function formatExtraKm(m) {
+    if (!isFinite(m)) return "";
+    if (m < 100) return "";
+    return "+" + (m / 1000).toFixed(1) + " km";
+  }
+
+  async function searchStopsAlongRoute(categoryKey) {
+    const section = $("stops");
+    const route = selectedRoute();
+    if (!section || !route) return;
+    const cat = STOP_CATEGORIES[categoryKey];
+    if (!cat) return;
+    v3.stopCategory = categoryKey;
+    const seq = ++v3.stopsSeq;
+    document.querySelectorAll("#stop-chips .stop-chip").forEach(function (c) {
+      const active = c.dataset.stop === categoryKey;
+      c.classList.toggle("is-active", active);
+      c.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    $("stops-hint").hidden = true;
+    $("stops-status").textContent = "Searching…";
+    setStopsMessage("");
+    $("stops-list").textContent = "";
+    clearStopMarkers();
+
+    if (!route.encodedPolyline) {
+      $("stops-status").textContent = "";
+      setStopsMessage("Route details aren't available for a stop search.");
+      return;
+    }
+    const originLL = routeEndpointLatLng(route, "start");
+    const body = {
+      textQuery: cat.query,
+      searchAlongRouteParameters: { polyline: { encodedPolyline: route.encodedPolyline } },
+      pageSize: 5,
+      languageCode: "en-CA"
+    };
+    const routingParameters = { travelMode: "DRIVE", routingPreference: "TRAFFIC_AWARE" };
+    if (originLL) routingParameters.origin = { latitude: originLL.lat, longitude: originLL.lng };
+    if (dom.avoidTolls.checked || dom.avoidHighways.checked) {
+      routingParameters.routeModifiers = {
+        avoidTolls: !!dom.avoidTolls.checked,
+        avoidHighways: !!dom.avoidHighways.checked
+      };
+    }
+    body.routingParameters = routingParameters;
+
+    let data = null;
+    let status = 0;
+    try {
+      const res = await fetch(PLACES_SEARCH_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Goog-Api-Key": API_KEY,
+          "X-Goog-FieldMask": PLACES_FIELD_MASK
+        },
+        body: JSON.stringify(body)
+      });
+      status = res.status;
+      try { data = await res.json(); } catch (e) { data = null; }
+    } catch (e) {
+      if (seq !== v3.stopsSeq) return;
+      $("stops-status").textContent = "";
+      setStopsMessage("Network error while searching for stops. Check your connection and try again.");
+      return;
+    }
+    if (seq !== v3.stopsSeq) return;
+    $("stops-status").textContent = "";
+    if (status < 200 || status >= 300) {
+      setStopsMessage(status === 403
+        ? "Stop search isn't available right now (Google Places API access was denied)."
+        : "Couldn't search for stops right now. Please try again.");
+      return;
+    }
+    const places = data && Array.isArray(data.places) ? data.places : [];
+    const summaries = data && Array.isArray(data.routingSummaries) ? data.routingSummaries : [];
+    const base = baselineForDetour(route);
+    const results = places.slice(0, 5).map(function (p, i) {
+      const loc = p.location ? { lat: p.location.latitude, lng: p.location.longitude } : null;
+      const openNow = p.currentOpeningHours && typeof p.currentOpeningHours.openNow === "boolean"
+        ? p.currentOpeningHours.openNow : null;
+      return {
+        placeId: p.id || null,
+        name: (p.displayName && p.displayName.text) || "Unnamed place",
+        address: p.formattedAddress || "",
+        rating: typeof p.rating === "number" ? p.rating : null,
+        ratingCount: typeof p.userRatingCount === "number" ? p.userRatingCount : null,
+        openNow: openNow,
+        location: loc,
+        googleMapsUri: p.googleMapsUri || "",
+        detour: detourInfo(summaries[i], base)
+      };
+    }).filter(function (r) { return r.location || r.placeId; });
+
+    v3.stopResults = results;
+    if (!results.length) {
+      setStopsMessage("No " + cat.label.toLowerCase() + " stops found along this route.");
+      return;
+    }
+    renderStopsList(results, cat);
+    drawStopMarkers(results);
+  }
+
+  function renderStopsList(results, cat) {
+    const list = $("stops-list");
+    list.textContent = "";
+    results.forEach(function (r, idx) {
+      const li = el("li", "stop-item");
+      const head = el("div", "stop-head");
+      const num = el("span", "stop-num", String(idx + 1));
+      head.appendChild(num);
+      const titleWrap = el("div", "stop-title-wrap");
+      titleWrap.appendChild(el("span", "stop-name", r.name));
+      if (r.address) titleWrap.appendChild(el("span", "stop-address", r.address));
+      head.appendChild(titleWrap);
+      li.appendChild(head);
+
+      const meta = el("div", "stop-meta");
+      if (r.rating != null) {
+        meta.appendChild(el("span", "stop-pill stop-rating", "★ " + r.rating.toFixed(1) + (r.ratingCount ? " (" + r.ratingCount + ")" : "")));
+      }
+      if (r.openNow === true) meta.appendChild(el("span", "stop-pill stop-open", "Open now"));
+      if (r.openNow === false) meta.appendChild(el("span", "stop-pill stop-closed", "Closed now"));
+      if (r.detour) {
+        const extra = formatExtra(r.detour.extraSec);
+        const km = formatExtraKm(r.detour.extraM);
+        let txt = extra === "minimal detour" ? "Minimal detour" : "Detour " + extra;
+        if (km) txt += " · " + km;
+        if (isFinite(r.detour.totalSec)) txt += " · trip " + formatDuration(r.detour.totalSec);
+        meta.appendChild(el("span", "stop-pill stop-detour", txt));
+      }
+      li.appendChild(meta);
+
+      const actions = el("div", "stop-actions");
+      const already = state.stops.some(function (st) {
+        return (st.placeId && st.placeId === r.placeId) ||
+          (st.location && r.location && Math.abs(st.location.lat - r.location.lat) < 1e-5 && Math.abs(st.location.lng - r.location.lng) < 1e-5);
+      });
+      const add = el("button", "mini-btn" + (already ? " is-added" : ""), already ? "Added ✓" : "Add as stop");
+      add.type = "button";
+      add.disabled = already;
+      add.setAttribute("aria-label", "Add " + r.name + " as a stop");
+      add.addEventListener("click", function () { addStop(r); });
+      actions.appendChild(add);
+      if (r.googleMapsUri) {
+        const link = el("a", "mini-btn mini-btn-plain", "View");
+        link.href = r.googleMapsUri;
+        link.target = "_blank";
+        link.rel = "noopener";
+        actions.appendChild(link);
+      }
+      li.appendChild(actions);
+      li.addEventListener("click", function (e) {
+        if (e.target.closest("button, a")) return;
+        highlightStop(idx, false);
+      });
+      list.appendChild(li);
+    });
+  }
+
+  function renderStopBanner() {
+    const banner = $("stop-banner");
+    if (!banner) return;
+    if (!state.stops.length) {
+      banner.hidden = true;
+      return;
+    }
+    const names = state.stops.map(function (st) { return st.name; }).join(", ");
+    let txt = "Stop added: " + names;
+    if (v3.baseline && state.routes.length) {
+      const extra = state.routes[0].durationSec - v3.baseline.durationSec;
+      if (isFinite(extra)) {
+        const ex = formatExtra(extra);
+        txt += " · trip " + formatDuration(state.routes[0].durationSec) + " (" + (ex.charAt(0) === "+" ? ex + " vs direct" : ex) + ")";
+      }
+    }
+    $("stop-banner-text").textContent = txt;
+    banner.hidden = false;
+  }
+
+  async function recomputeWithStops() {
+    if (!state.lastOrigin || !state.lastDestination) return;
+    const ld = state.lastDepart || {};
+    const body = buildRoutesRequest(state.lastOrigin, state.lastDestination, {
+      avoidTolls: dom.avoidTolls.checked,
+      avoidHighways: dom.avoidHighways.checked,
+      departureTime: ld.departureTime || undefined,
+      intermediates: state.stops
+    });
+    setBusy(true);
+    try {
+      const raw = await fetchRoutes(body);
+      const routes = normalizeRoutes(raw);
+      if (!routes.length) throw userError("No driving route found through that stop.");
+      state.routes = routes;
+      state.selectedIndex = 0;
+      drawRoutes(routes);
+      renderResults(routes, ld.date || null, ld.arriveBy || null);
+      selectRoute(0, false);
+      renderStopBanner();
+      onRouteComputedExtras();
+      runLeaveComparison({
+        origin: state.lastOrigin,
+        destination: state.lastDestination,
+        departDate: ld.date || null,
+        arriveBy: ld.arriveBy || null,
+        baseDurationSec: routes[0].durationSec,
+        baseIsNow: !ld.date
+      });
+      if (isMobileLayout()) {
+        try { dom.results.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" }); } catch (e) { /* ignore */ }
+      }
+    } catch (err) {
+      showError((err && err.userMessage) || "Couldn't recompute the route with that stop.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function addStop(r) {
+    hideError();
+    if (!state.stops.length && state.routes.length) {
+      // Remember the direct trip so detours stay comparable.
+      const fastest = state.routes[0];
+      v3.baseline = { durationSec: fastest.durationSec, distanceMeters: fastest.distanceMeters };
+    }
+    // One added stop at a time: replace any previous stop.
+    state.stops = [{
+      placeId: r.placeId || null,
+      location: r.location,
+      name: r.name
+    }];
+    recomputeWithStops();
+  }
+
+  function removeStops() {
+    state.stops = [];
+    v3.baseline = null;
+    recomputeWithStops();
+  }
+
+  /* ---------------- Destination weather ---------------- */
+
+  const WEATHER_EMOJI = [
+    [/THUNDER/, "⛈️"],
+    [/SNOW|BLIZZARD|FLURR|SLEET|ICE/, "🌨️"],
+    [/RAIN|SHOWER|DRIZZLE/, "🌧️"],
+    [/FOG|HAZE|MIST/, "🌫️"],
+    [/WIND/, "💨"],
+    [/CLOUDY/, "☁️"],
+    [/PARTLY|MOSTLY_CLEAR/, "⛅"],
+    [/CLEAR|SUNNY/, "☀️"]
+  ];
+
+  function weatherEmoji(type, isDaytime) {
+    const t = String(type || "").toUpperCase();
+    for (let i = 0; i < WEATHER_EMOJI.length; i++) {
+      if (WEATHER_EMOJI[i][0].test(t)) {
+        if (WEATHER_EMOJI[i][1] === "☀️" && isDaytime === false) return "🌙";
+        if (WEATHER_EMOJI[i][1] === "⛅" && isDaytime === false) return "☁️";
+        return WEATHER_EMOJI[i][1];
+      }
+    }
+    return "🌡️";
+  }
+
+  function tempText(t) {
+    if (!t || typeof t.degrees !== "number") return "";
+    return Math.round(t.degrees) + "°" + (t.unit === "FAHRENHEIT" ? "F" : "C");
+  }
+
+  function precipPercent(p) {
+    const prob = p && p.probability;
+    return prob && typeof prob.percent === "number" ? prob.percent : null;
+  }
+
+  async function weatherGet(url, lat, lng, extra) {
+    const qs = new URLSearchParams({
+      "location.latitude": String(lat),
+      "location.longitude": String(lng),
+      unitsSystem: "METRIC",
+      languageCode: "en"
+    });
+    Object.keys(extra || {}).forEach(function (k) { qs.set(k, String(extra[k])); });
+    const res = await fetch(url + "?" + qs.toString(), {
+      method: "GET",
+      headers: { "X-Goog-Api-Key": API_KEY }
+    });
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    return { status: res.status, data: data };
+  }
+
+  function arrivalTimeMs(route) {
+    const ld = state.lastDepart || {};
+    if (ld.arriveBy) return ld.arriveBy.getTime();
+    const base = ld.date ? ld.date.getTime() : Date.now();
+    return base + (route && isFinite(route.durationSec) ? route.durationSec * 1000 : 0);
+  }
+
+  async function loadDestinationWeather() {
+    const section = $("weather");
+    if (!section) return;
+    if (v3.weatherUnavailable) { section.hidden = true; return; }
+    const route = selectedRoute();
+    const dest = routeEndpointLatLng(route, "end");
+    if (!dest) { section.hidden = true; return; }
+    const seq = ++v3.weatherSeq;
+
+    let cur;
+    try {
+      cur = await weatherGet(WEATHER_CURRENT_URL, dest.lat, dest.lng);
+    } catch (e) {
+      section.hidden = true;
+      return;
+    }
+    if (seq !== v3.weatherSeq) return;
+    if (cur.status === 403 || cur.status === 401) {
+      v3.weatherUnavailable = true; // key not authorized for Weather API: hide quietly
+      section.hidden = true;
+      return;
+    }
+    if (cur.status !== 200 || !cur.data) { section.hidden = true; return; }
+
+    const d = cur.data;
+    const nowBox = $("weather-now");
+    nowBox.textContent = "";
+    const icon = el("span", "weather-icon", weatherEmoji(d.weatherCondition && d.weatherCondition.type, d.isDaytime));
+    nowBox.appendChild(icon);
+    const main = el("div", "weather-main");
+    main.appendChild(el("span", "weather-temp", tempText(d.temperature) || "—"));
+    const desc = d.weatherCondition && d.weatherCondition.description && d.weatherCondition.description.text;
+    main.appendChild(el("span", "weather-desc", desc || ""));
+    nowBox.appendChild(main);
+    const details = el("div", "weather-details");
+    const feels = tempText(d.feelsLikeTemperature);
+    if (feels) details.appendChild(el("span", null, "Feels like " + feels));
+    const pp = precipPercent(d.precipitation);
+    if (pp != null) details.appendChild(el("span", null, "Precipitation " + pp + "%"));
+    if (d.wind && d.wind.speed && typeof d.wind.speed.value === "number") {
+      details.appendChild(el("span", null, "Wind " + Math.round(d.wind.speed.value) + " km/h"));
+    }
+    nowBox.appendChild(details);
+    const destName = state.lastDestination ? shortName(endpointName(state.lastDestination)) : "";
+    $("weather-place").textContent = destName;
+    section.hidden = false;
+
+    // Hourly forecast around arrival (only if arrival is in the future beyond the current hour).
+    const arrBox = $("weather-arrival");
+    arrBox.hidden = true;
+    arrBox.textContent = "";
+    const arrivalMs = arrivalTimeMs(route);
+    const hoursAhead = Math.ceil((arrivalMs - Date.now()) / 3600000) + 1;
+    if (hoursAhead < 1 || hoursAhead > 24) return;
+    try {
+      const hourly = await weatherGet(WEATHER_HOURLY_URL, dest.lat, dest.lng, { hours: Math.max(2, hoursAhead) });
+      if (seq !== v3.weatherSeq) return;
+      if (hourly.status !== 200 || !hourly.data || !Array.isArray(hourly.data.forecastHours)) return;
+      let best = null;
+      hourly.data.forecastHours.forEach(function (h) {
+        const st = h.interval && h.interval.startTime ? Date.parse(h.interval.startTime) : NaN;
+        const en = h.interval && h.interval.endTime ? Date.parse(h.interval.endTime) : st + 3600000;
+        if (isFinite(st) && arrivalMs >= st && arrivalMs < en) best = h;
+      });
+      if (!best) return;
+      const hDesc = best.weatherCondition && best.weatherCondition.description && best.weatherCondition.description.text;
+      const hpp = precipPercent(best.precipitation);
+      arrBox.appendChild(el("span", "weather-arrival-icon", weatherEmoji(best.weatherCondition && best.weatherCondition.type, best.isDaytime)));
+      const txt = "At arrival (~" + formatClock(arrivalMs) + "): " + (tempText(best.temperature) || "") +
+        (hDesc ? " · " + hDesc : "") + (hpp != null ? " · Precipitation " + hpp + "%" : "");
+      arrBox.appendChild(el("span", null, txt));
+      arrBox.hidden = false;
+    } catch (e) { /* hourly is optional */ }
+  }
+
+  /* ---------------- Hooks ---------------- */
+
+  function onRouteComputedExtras() {
+    const stopsSection = $("stops");
+    if (stopsSection) stopsSection.hidden = false;
+    if (v3.stopCategory) {
+      searchStopsAlongRoute(v3.stopCategory);
+    }
+    loadDestinationWeather();
+  }
+
+  function onSelectedRouteChangedExtras() {
+    if (v3.stopCategory) searchStopsAlongRoute(v3.stopCategory);
+  }
+
+  function bindV3() {
+    document.querySelectorAll("#stop-chips .stop-chip").forEach(function (c) {
+      c.addEventListener("click", function () { searchStopsAlongRoute(c.dataset.stop); });
+    });
+    const rm = $("stop-remove");
+    if (rm) rm.addEventListener("click", removeStops);
+  }
+
   /* ---------------- Init ---------------- */
 
   function cacheDom() {
@@ -2012,6 +2586,7 @@
 
     state.ready = true;
     try { initExtras(PAE); } catch (e) { /* extras are non-essential */ }
+    try { bindV3(); } catch (e) { /* non-essential */ }
   }
 
   if (document.readyState === "loading") {

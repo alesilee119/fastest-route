@@ -123,6 +123,37 @@
       <span>Open in Google Maps</span>
     </a>
 
+    <div id="stop-banner" class="stop-banner" hidden>
+      <span id="stop-banner-text" class="stop-banner-text"></span>
+      <button type="button" id="stop-remove" class="mini-btn">Remove stop</button>
+    </div>
+
+    <section id="stops" class="card panel stops" aria-labelledby="stops-heading" hidden>
+      <div class="panel-head">
+        <h2 id="stops-heading">Stops along the way</h2>
+        <span id="stops-status" class="panel-status"></span>
+      </div>
+      <div id="stop-chips" class="chips-row stop-chips" role="group" aria-label="Type of stop">
+        <button type="button" class="fav-chip stop-chip" data-stop="gas" aria-pressed="false">⛽ Gas</button>
+        <button type="button" class="fav-chip stop-chip" data-stop="coffee" aria-pressed="false">☕ Coffee</button>
+        <button type="button" class="fav-chip stop-chip" data-stop="food" aria-pressed="false">🍔 Food</button>
+        <button type="button" class="fav-chip stop-chip" data-stop="ev" aria-pressed="false">🔌 EV charging</button>
+        <button type="button" class="fav-chip stop-chip" data-stop="washroom" aria-pressed="false">🚻 Washroom / rest stop</button>
+      </div>
+      <p id="stops-hint" class="hint">Tap a category to find places along your selected route.</p>
+      <p id="stops-message" class="hint" hidden></p>
+      <ol id="stops-list" class="stops-list"></ol>
+    </section>
+
+    <section id="weather" class="card panel weather" aria-labelledby="weather-heading" hidden>
+      <div class="panel-head">
+        <h2 id="weather-heading">Weather at destination</h2>
+        <span id="weather-place" class="panel-status"></span>
+      </div>
+      <div id="weather-now" class="weather-now"></div>
+      <div id="weather-arrival" class="weather-arrival" hidden></div>
+    </section>
+
     <section id="leave-time" class="card panel leave-time" aria-labelledby="leave-time-heading" hidden>
       <div class="panel-head">
         <h2 id="leave-time-heading">Best time to leave</h2>

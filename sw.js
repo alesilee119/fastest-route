@@ -1,7 +1,7 @@
 /* Fastest Route service worker — caches the app shell.
    Bump CACHE_VERSION on every release. The new worker waits until the app is
    closed (no open windows) before activating, so updates apply on the next open. */
-const CACHE_VERSION = "fr-v4";
+const CACHE_VERSION = "fr-v5";
 const CACHE_NAME = "fastest-route-" + CACHE_VERSION;
 const SHELL = [
   "./",
